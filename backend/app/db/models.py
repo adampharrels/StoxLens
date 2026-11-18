@@ -125,3 +125,16 @@ class TriageSnapshot(Base):
     rsi: Mapped[float] = mapped_column(Float)
     moving_average_status: Mapped[str] = mapped_column(String(24))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive, index=True)
+
+
+class CompanyFinancials(Base):
+    """Latest normalised annual statements per ticker, saved so valuations do not re-fetch them."""
+
+    __tablename__ = "company_financials"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ticker: Mapped[str] = mapped_column(String(24), unique=True, index=True)
+    source: Mapped[str] = mapped_column(String(40))
+    currency: Mapped[str] = mapped_column(String(12), default="")
+    payload: Mapped[dict[str, object]] = mapped_column(JsonType)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive)
