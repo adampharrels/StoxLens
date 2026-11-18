@@ -1,10 +1,13 @@
 import type {
+  AssumptionValue,
+  DCFResponse,
   PricePoint,
   ReportListItem,
   ResearchResponse,
   ResearchResult,
   SignalSnapshot,
   TriageResponse,
+  ValuationInputs,
   WatchlistItem
 } from "@/lib/types";
 
@@ -114,3 +117,12 @@ export const removeWatchlistItem = (ticker: string) => deleteJson(`/api/watchlis
 export const getTriage = () => getJson<TriageResponse>("/api/triage");
 
 export const runTriage = () => postJson<TriageResponse>("/api/triage/run");
+
+export const getValuationInputs = (ticker: string) =>
+  getJson<ValuationInputs>(`/api/valuation/${encodeURIComponent(ticker)}/inputs`);
+
+export const refreshValuationInputs = (ticker: string) =>
+  postJson<ValuationInputs>(`/api/valuation/${encodeURIComponent(ticker)}/refresh`);
+
+export const runValuation = (ticker: string, overrides: Record<string, AssumptionValue> = {}) =>
+  postJson<DCFResponse>(`/api/valuation/${encodeURIComponent(ticker)}/dcf`, { overrides });
