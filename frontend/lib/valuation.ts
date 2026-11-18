@@ -1,3 +1,4 @@
+import { fmtMoney } from "@/lib/format";
 import type { AssumptionValue, DCFResult, PricePoint } from "@/lib/types";
 
 // How each assumption is shown and typed. Rates are entered as percentages and money in millions,
@@ -141,5 +142,4 @@ export const fmtMillions = (value: number): string => {
 export const fmtRate = (value: number | null | undefined, decimals = 1): string =>
   typeof value === "number" && Number.isFinite(value) ? `${(value * 100).toFixed(decimals)}%` : "–";
 
-export const fmtPerShare = (value: number, currency: string): string =>
-  `${currency ? `${currency} ` : ""}${value.toFixed(2)}`;
+export const fmtPerShare = fmtMoney;
