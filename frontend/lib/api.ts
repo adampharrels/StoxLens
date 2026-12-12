@@ -126,3 +126,17 @@ export const refreshValuationInputs = (ticker: string) =>
 
 export const runValuation = (ticker: string, overrides: Record<string, AssumptionValue> = {}) =>
   postJson<DCFResponse>(`/api/valuation/${encodeURIComponent(ticker)}/dcf`, { overrides });
+
+export async function exportValuation(ticker: string, overrides: Record<string, AssumptionValue> = {}): Promise<Blob> {
+  const res = await fetch(`${apiUrl()}/api/valuation/${encodeURIComponent(ticker)}/export`, {
+    method: "POST",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ overrides })
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new ApiError(res.status, body.detail ?? `Export failed: ${res.status}`);
+  }
+  return res.blob();
+}

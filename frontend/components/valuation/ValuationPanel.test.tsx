@@ -1,10 +1,11 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ValuationPanel } from "@/components/valuation/ValuationPanel";
-import { getValuationInputs, refreshValuationInputs, runValuation } from "@/lib/api";
+import { exportValuation, getValuationInputs, refreshValuationInputs, runValuation } from "@/lib/api";
 import type { Assumption, DCFResponse, ValuationInputs } from "@/lib/types";
 
 vi.mock("@/lib/api", () => ({
+  exportValuation: vi.fn(),
   getValuationInputs: vi.fn(),
   refreshValuationInputs: vi.fn(),
   runValuation: vi.fn()
@@ -13,6 +14,7 @@ vi.mock("@/lib/api", () => ({
 const mockedInputs = vi.mocked(getValuationInputs);
 const mockedRefresh = vi.mocked(refreshValuationInputs);
 const mockedRun = vi.mocked(runValuation);
+const mockedExport = vi.mocked(exportValuation);
 
 const assumption = (key: string, label: string, value: Assumption["value"], source: Assumption["source"] = "historical"): Assumption => ({
   key,
@@ -114,6 +116,7 @@ beforeEach(() => {
   mockedInputs.mockReset();
   mockedRefresh.mockReset();
   mockedRun.mockReset();
+  mockedExport.mockReset();
 });
 
 afterEach(cleanup);
@@ -180,6 +183,45 @@ describe("ValuationPanel", () => {
 
     expect(screen.getByText("Enter a number.")).toBeTruthy();
     expect(mockedRun).not.toHaveBeenCalled();
+  });
+
+  it("exports the valuation on screen, not unsaved edits, as an xlsx download", async () => {
+    mockedInputs.mockResolvedValue(readyInputs);
+    mockedRun.mockResolvedValue(dcf);
+    mockedExport.mockResolvedValue(new Blob(["xlsx"]));
+    const createObjectURL = vi.fn(() => "blob:model");
+    const revokeObjectURL = vi.fn();
+    Object.assign(URL, { createObjectURL, revokeObjectURL });
+    const clicked: string[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      clicked.push(this.download);
+    });
+    render(<ValuationPanel ticker="IBM" lastPrice={25} priceHistory={[]} />);
+    await screen.findByText("Implied value per share");
+
+    fireEvent.change(screen.getByLabelText("Terminal growth"), { target: { value: "3" } });
+    fireEvent.click(screen.getByText("Run valuation"));
+    await waitFor(() => expect(mockedRun).toHaveBeenLastCalledWith("IBM", { terminal_growth: 0.03 }));
+    fireEvent.change(screen.getByLabelText("Beta"), { target: { value: "1.5" } });
+    fireEvent.click(await screen.findByText("Export to Excel"));
+
+    await waitFor(() => expect(mockedExport).toHaveBeenCalledWith("IBM", { terminal_growth: 0.03 }));
+    await waitFor(() => expect(clicked).toHaveLength(1));
+    expect(clicked[0]).toMatch(/^IBM_DCF_\d{4}-\d{2}-\d{2}\.xlsx$/);
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:model");
+    click.mockRestore();
+  });
+
+  it("explains a failed export", async () => {
+    mockedInputs.mockResolvedValue(readyInputs);
+    mockedRun.mockResolvedValue(dcf);
+    mockedExport.mockRejectedValue(new Error("Provide values for: Base revenue."));
+    render(<ValuationPanel ticker="IBM" lastPrice={25} priceHistory={[]} />);
+    await screen.findByText("Implied value per share");
+
+    fireEvent.click(screen.getByText("Export to Excel"));
+
+    expect((await screen.findByRole("alert")).textContent).toContain("Provide values for");
   });
 
   it("shows the server's explanation when the valuation is rejected", async () => {

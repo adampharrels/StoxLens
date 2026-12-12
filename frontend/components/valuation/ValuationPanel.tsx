@@ -7,7 +7,7 @@ import { HistoryRatios } from "@/components/valuation/HistoryRatios";
 import { ProjectionTable } from "@/components/valuation/ProjectionTable";
 import { SensitivityGrid } from "@/components/valuation/SensitivityGrid";
 import { ValuationSummary } from "@/components/valuation/ValuationSummary";
-import { getValuationInputs, refreshValuationInputs, runValuation } from "@/lib/api";
+import { exportValuation, getValuationInputs, refreshValuationInputs, runValuation } from "@/lib/api";
 import type { AssumptionValue, DCFResponse, PricePoint, ValuationInputs } from "@/lib/types";
 import { buildOverrides, fmtRate, sensitivityRange, tradingRange } from "@/lib/valuation";
 
@@ -24,13 +24,32 @@ function fetchedLabel(value: string | null) {
 
 const errorMessage = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback);
 
+function saveFile(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+function exportFilename(ticker: string) {
+  const today = new Date();
+  const date = [today.getFullYear(), today.getMonth() + 1, today.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
+  return `${ticker.replace(/[^A-Za-z0-9._-]/g, "")}_DCF_${date}.xlsx`;
+}
+
 export function ValuationPanel({ ticker, lastPrice, priceHistory }: Props) {
   const [inputs, setInputs] = useState<ValuationInputs | null>(null);
   const [valuation, setValuation] = useState<DCFResponse | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [toggles, setToggles] = useState<Record<string, boolean>>({});
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  const [status, setStatus] = useState<"loading" | "idle" | "running" | "refreshing">("loading");
+  const [status, setStatus] = useState<"loading" | "idle" | "running" | "refreshing" | "exporting">("loading");
+  // Overrides behind the valuation on screen; exports use these so the workbook matches what is shown.
+  const [appliedOverrides, setAppliedOverrides] = useState<Record<string, AssumptionValue>>({});
   const [error, setError] = useState<string | null>(null);
   // Ignore responses that arrive after the user has moved to another ticker or started a newer request.
   const requestRef = useRef(0);
@@ -44,6 +63,7 @@ export function ValuationPanel({ ticker, lastPrice, priceHistory }: Props) {
         const next = await runValuation(ticker, overrides);
         if (requestRef.current !== request) return;
         setValuation(next);
+        setAppliedOverrides(overrides);
       } catch (runError) {
         if (requestRef.current !== request) return;
         setError(errorMessage(runError, "Valuation failed. Check the assumptions and try again."));
@@ -58,6 +78,7 @@ export function ValuationPanel({ ticker, lastPrice, priceHistory }: Props) {
     const request = ++requestRef.current;
     setInputs(null);
     setValuation(null);
+    setAppliedOverrides({});
     setDrafts({});
     setToggles({});
     setFieldErrors({});
@@ -113,6 +134,18 @@ export function ValuationPanel({ ticker, lastPrice, priceHistory }: Props) {
     }
   }
 
+  async function onExport() {
+    setStatus("exporting");
+    setError(null);
+    try {
+      saveFile(await exportValuation(ticker, appliedOverrides), exportFilename(ticker));
+    } catch (exportError) {
+      setError(errorMessage(exportError, "Excel export failed. Try again."));
+    } finally {
+      setStatus("idle");
+    }
+  }
+
   if (status === "loading") {
     return <div className="py-6 text-sm text-muted">Loading valuation inputs…</div>;
   }
@@ -124,7 +157,7 @@ export function ValuationPanel({ ticker, lastPrice, priceHistory }: Props) {
     );
   }
 
-  const busy = status === "running" || status === "refreshing";
+  const busy = status === "running" || status === "refreshing" || status === "exporting";
   const currency = valuation?.currency || inputs.currency;
   const assumptions = valuation?.assumptions ?? inputs.assumptions;
   const result = valuation?.result;
@@ -165,6 +198,15 @@ export function ValuationPanel({ ticker, lastPrice, priceHistory }: Props) {
             onClick={onRun}
           >
             {status === "running" ? "Running…" : "Run valuation"}
+          </button>
+          <button
+            type="button"
+            className="h-8 border border-border px-3 text-sm text-secondary hover:border-accent disabled:opacity-50"
+            disabled={busy || !result}
+            onClick={onExport}
+            title={hasEdits ? "Exports the last valuation run; run again to include unsaved edits" : "Download an Excel model with live formulas"}
+          >
+            {status === "exporting" ? "Exporting…" : "Export to Excel"}
           </button>
         </div>
       </div>
