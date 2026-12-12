@@ -11,6 +11,7 @@ import { MetricsTable } from "@/components/research/MetricsTable";
 import { PriceChart } from "@/components/research/PriceChart";
 import { SignalScores } from "@/components/research/SignalScores";
 import { ResearchTab, Tabs } from "@/components/research/Tabs";
+import { ValuationPanel } from "@/components/valuation/ValuationPanel";
 import type { PricePoint, ResearchResponse } from "@/lib/types";
 import { runResearch } from "@/lib/api";
 
@@ -64,6 +65,7 @@ export function ResearchWorkspace({ data, chartData }: { data: ResearchResponse;
         sector={currentData.sector}
         price={currentData.price}
         priceChangePct={currentData.price_change_pct}
+        currency={currentData.currency}
       />
       <div className="mb-3 flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
         <div className="text-xs text-muted">Saved metrics based on daily candles.</div>
@@ -104,6 +106,9 @@ export function ResearchWorkspace({ data, chartData }: { data: ResearchResponse;
         </>
       )}
       {tab === "Signals" && <SignalScores signals={currentData.signals} overall={overall} />}
+      {tab === "Valuation" && (
+        <ValuationPanel ticker={currentData.ticker} lastPrice={currentData.price} priceHistory={currentChartData} />
+      )}
       {tab === "AI Brief" && <AIBrief report={currentData.latest_report} ticker={currentData.ticker} />}
       {tab === "History" && <HistoryTable data={currentChartData} />}
     </div>

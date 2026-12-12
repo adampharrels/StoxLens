@@ -1,6 +1,6 @@
 "use client";
 
-const tabs = ["Overview", "Signals", "AI Brief", "History"] as const;
+const tabs = ["Overview", "Signals", "Valuation", "AI Brief", "History"] as const;
 
 export type ResearchTab = (typeof tabs)[number];
 

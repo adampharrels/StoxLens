@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
-from app.api.routes import candles, chart, compare, news, reports, research, triage, watchlist
+from app.api.routes import candles, chart, compare, news, reports, research, triage, valuation, watchlist
 from app.db.session import init_db
 
 
@@ -55,4 +55,5 @@ app.include_router(watchlist.router, prefix="/api/watchlist", tags=["watchlist"]
 app.include_router(compare.router, prefix="/api/compare", tags=["compare"])
 app.include_router(triage.router, prefix="/api/triage", tags=["triage"])
 app.include_router(news.router, prefix="/api/news", tags=["news"])
+app.include_router(valuation.router, prefix="/api/valuation", tags=["valuation"])
 app.include_router(candles.router, prefix="/ws", tags=["candles"])

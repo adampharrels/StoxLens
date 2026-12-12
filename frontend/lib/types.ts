@@ -184,3 +184,100 @@ export interface TriageResponse {
   generated_at: string;
   items: TriageItem[];
 }
+
+export type AssumptionSource = "historical" | "market" | "default" | "user" | "missing";
+export type AssumptionValue = number | boolean | number[] | null;
+
+export interface Assumption {
+  key: string;
+  label: string;
+  value: AssumptionValue;
+  source: AssumptionSource;
+  note: string;
+}
+
+export interface HistoricalYear {
+  fiscal_year_end: string;
+  revenue: number;
+  revenue_growth: number | null;
+  operating_margin: number | null;
+  effective_tax_rate: number | null;
+  da_pct_revenue: number | null;
+  capex_pct_revenue: number | null;
+  nwc_pct_revenue: number | null;
+}
+
+export interface ValuationInputs {
+  ticker: string;
+  status: "ready" | "no_statements";
+  message: string | null;
+  currency: string;
+  source: string | null;
+  fetched_at: string | null;
+  assumptions: Assumption[];
+  history: HistoricalYear[];
+}
+
+export interface DCFProjectionYear {
+  year: number;
+  revenue: number;
+  revenue_growth: number;
+  ebit: number;
+  ebit_margin: number;
+  taxes: number;
+  nopat: number;
+  da: number;
+  ebitda: number;
+  capex: number;
+  change_in_nwc: number;
+  ufcf: number;
+  discount_period: number;
+  discount_factor: number;
+  pv_ufcf: number;
+}
+
+export interface DCFResult {
+  projection: DCFProjectionYear[];
+  wacc: {
+    cost_of_equity: number;
+    after_tax_cost_of_debt: number;
+    equity_weight: number;
+    debt_weight: number;
+    wacc: number;
+  };
+  terminal_value: {
+    growth_rate: number;
+    value: number;
+    discount_period: number;
+    present_value: number;
+    implied_exit_multiple: number | null;
+    exit_multiple: number | null;
+    exit_multiple_value: number | null;
+    exit_multiple_implied_growth: number | null;
+  };
+  bridge: {
+    pv_ufcf: number;
+    pv_terminal_value: number;
+    enterprise_value: number;
+    total_debt: number;
+    cash: number;
+    net_debt: number;
+    equity_value: number;
+    shares_outstanding: number;
+    value_per_share: number;
+    terminal_value_share: number | null;
+  };
+  sensitivity: {
+    wacc_values: number[];
+    growth_values: number[];
+    value_per_share: Array<Array<number | null>>;
+  };
+  checks: Array<{ code: string; severity: "warning" | "info"; message: string }>;
+}
+
+export interface DCFResponse {
+  ticker: string;
+  currency: string;
+  assumptions: Assumption[];
+  result: DCFResult;
+}

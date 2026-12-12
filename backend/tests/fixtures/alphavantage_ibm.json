@@ -1,0 +1,175 @@
+{
+  "INCOME_STATEMENT": {
+    "symbol": "IBM",
+    "annualReports": [
+      {
+        "fiscalDateEnding": "2025-12-31",
+        "reportedCurrency": "USD",
+        "totalRevenue": "67536000000",
+        "operatingIncome": "12492000000",
+        "ebit": "12263000000",
+        "depreciationAndAmortization": "5021000000",
+        "incomeBeforeTax": "10328000000",
+        "incomeTaxExpense": "-242000000",
+        "interestExpense": "1935000000"
+      },
+      {
+        "fiscalDateEnding": "2024-12-31",
+        "reportedCurrency": "USD",
+        "totalRevenue": "62753000000",
+        "operatingIncome": "10074000000",
+        "ebit": "7509000000",
+        "depreciationAndAmortization": "4667000000",
+        "incomeBeforeTax": "5797000000",
+        "incomeTaxExpense": "-218000000",
+        "interestExpense": "1712000000"
+      },
+      {
+        "fiscalDateEnding": "2023-12-31",
+        "reportedCurrency": "USD",
+        "totalRevenue": "61860000000",
+        "operatingIncome": "7514000000",
+        "ebit": "7514000000",
+        "depreciationAndAmortization": "4395000000",
+        "incomeBeforeTax": "8690000000",
+        "incomeTaxExpense": "1176000000",
+        "interestExpense": "1607000000"
+      },
+      {
+        "fiscalDateEnding": "2022-12-31",
+        "reportedCurrency": "USD",
+        "totalRevenue": "60530000000",
+        "operatingIncome": "8174000000",
+        "ebit": "2372000000",
+        "depreciationAndAmortization": "4802000000",
+        "incomeBeforeTax": "1156000000",
+        "incomeTaxExpense": "-626000000",
+        "interestExpense": "1216000000"
+      },
+      {
+        "fiscalDateEnding": "2021-12-31",
+        "reportedCurrency": "USD",
+        "totalRevenue": "57351000000",
+        "operatingIncome": "6832000000",
+        "ebit": "7021000000",
+        "depreciationAndAmortization": "6417000000",
+        "incomeBeforeTax": "4837000000",
+        "incomeTaxExpense": "124000000",
+        "interestExpense": "1155000000"
+      }
+    ]
+  },
+  "BALANCE_SHEET": {
+    "symbol": "IBM",
+    "annualReports": [
+      {
+        "fiscalDateEnding": "2025-12-31",
+        "reportedCurrency": "USD",
+        "cashAndShortTermInvestments": "13641000000",
+        "cashAndCashEquivalentsAtCarryingValue": "13641000000",
+        "currentNetReceivables": "17639000000",
+        "inventory": "1220000000",
+        "currentAccountsPayable": "4756000000",
+        "shortLongTermDebtTotal": "67154000000",
+        "longTermDebt": "54836000000",
+        "shortTermDebt": "7224000000",
+        "commonStockSharesOutstanding": "948700000"
+      },
+      {
+        "fiscalDateEnding": "2024-12-31",
+        "reportedCurrency": "USD",
+        "cashAndShortTermInvestments": "13947000000",
+        "cashAndCashEquivalentsAtCarryingValue": "13947000000",
+        "currentNetReceivables": "14010000000",
+        "inventory": "1289000000",
+        "currentAccountsPayable": "4032000000",
+        "shortLongTermDebtTotal": "58396000000",
+        "longTermDebt": "49884000000",
+        "shortTermDebt": "5857000000",
+        "commonStockSharesOutstanding": "937200000"
+      },
+      {
+        "fiscalDateEnding": "2023-12-31",
+        "reportedCurrency": "USD",
+        "cashAndShortTermInvestments": "13068000000",
+        "cashAndCashEquivalentsAtCarryingValue": "13068000000",
+        "currentNetReceivables": "13956000000",
+        "inventory": "1161000000",
+        "currentAccountsPayable": "4132000000",
+        "shortLongTermDebtTotal": "59935000000",
+        "longTermDebt": "50121000000",
+        "shortTermDebt": "7246000000",
+        "commonStockSharesOutstanding": "922074000"
+      },
+      {
+        "fiscalDateEnding": "2022-12-31",
+        "reportedCurrency": "USD",
+        "cashAndShortTermInvestments": "7886000000",
+        "cashAndCashEquivalentsAtCarryingValue": "7886000000",
+        "currentNetReceivables": "7005000000",
+        "inventory": "1552000000",
+        "currentAccountsPayable": "4051000000",
+        "shortLongTermDebtTotal": "54013000000",
+        "longTermDebt": "46189000000",
+        "shortTermDebt": "5634000000",
+        "commonStockSharesOutstanding": "912269000"
+      },
+      {
+        "fiscalDateEnding": "2021-12-31",
+        "reportedCurrency": "USD",
+        "cashAndShortTermInvestments": "6650000000",
+        "cashAndCashEquivalentsAtCarryingValue": "6650000000",
+        "currentNetReceivables": "14977000000",
+        "inventory": "1649000000",
+        "currentAccountsPayable": "3955000000",
+        "shortLongTermDebtTotal": "55139000000",
+        "longTermDebt": "44917000000",
+        "shortTermDebt": "7760000000",
+        "commonStockSharesOutstanding": "904641001"
+      }
+    ]
+  },
+  "CASH_FLOW": {
+    "symbol": "IBM",
+    "annualReports": [
+      {
+        "fiscalDateEnding": "2025-12-31",
+        "reportedCurrency": "USD",
+        "capitalExpenditures": "1091000000",
+        "depreciationDepletionAndAmortization": "5021000000"
+      },
+      {
+        "fiscalDateEnding": "2024-12-31",
+        "reportedCurrency": "USD",
+        "capitalExpenditures": "1685000000",
+        "depreciationDepletionAndAmortization": "4667000000"
+      },
+      {
+        "fiscalDateEnding": "2023-12-31",
+        "reportedCurrency": "USD",
+        "capitalExpenditures": "1918000000",
+        "depreciationDepletionAndAmortization": "4381000000"
+      },
+      {
+        "fiscalDateEnding": "2022-12-31",
+        "reportedCurrency": "USD",
+        "capitalExpenditures": "1860000000",
+        "depreciationDepletionAndAmortization": "4802000000"
+      },
+      {
+        "fiscalDateEnding": "2021-12-31",
+        "reportedCurrency": "USD",
+        "capitalExpenditures": "2381000000",
+        "depreciationDepletionAndAmortization": "6416000000"
+      }
+    ]
+  },
+  "OVERVIEW": {
+    "Symbol": "IBM",
+    "Name": "International Business Machines",
+    "Currency": "USD",
+    "Beta": "0.764",
+    "SharesOutstanding": "945121000",
+    "MarketCapitalization": "229201248000"
+  }
+}

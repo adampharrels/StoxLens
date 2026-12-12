@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fmtCompactMoney, fmtPct, maSignalLabel, overallViewColor, scoreBar, signalArrow } from "@/lib/format";
+import { fmtCompactMoney, fmtMoney, fmtPct, maSignalLabel, overallViewColor, scoreBar, signalArrow } from "@/lib/format";
 
 describe("fmtPct", () => {
   it("prefixes non-negative values with a plus sign", () => {
@@ -9,6 +9,14 @@ describe("fmtPct", () => {
 
   it("keeps the minus sign for negative values", () => {
     expect(fmtPct(-0.25)).toBe("-25.0%");
+  });
+});
+
+describe("fmtMoney", () => {
+  it("labels prices with the data's currency code and never assumes one", () => {
+    expect(fmtMoney(231.09, "USD")).toBe("USD 231.09");
+    expect(fmtMoney(45.2, "AUD")).toBe("AUD 45.20");
+    expect(fmtMoney(231.09)).toBe("231.09");
   });
 });
 

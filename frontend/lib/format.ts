@@ -2,7 +2,8 @@ export const fmtPct = (n: number) => (n >= 0 ? "+" : "") + (n * 100).toFixed(1) 
 
 export const fmtNum = (n: number, dp = 1) => n.toFixed(dp);
 
-export const fmtMoney = (n: number) => "A$" + n.toFixed(2);
+// Prefix with the ISO currency code from the data (e.g. "USD 231.09"); never assume a currency.
+export const fmtMoney = (n: number, currency = ""): string => `${currency ? `${currency} ` : ""}${n.toFixed(2)}`;
 
 export const fmtCompactNumber = (n: number): string =>
   new Intl.NumberFormat("en-AU", {
