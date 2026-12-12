@@ -24,3 +24,10 @@ check_untyped_defs = true
 [[tool.mypy.overrides]]
 module = ["websockets.*"]
 ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+filterwarnings = [
+    # pycel (test-only formula evaluator) uses AST APIs deprecated in Python 3.12.
+    "ignore:ast.Str is deprecated:DeprecationWarning",
+    "ignore:Attribute s is deprecated:DeprecationWarning",
+]

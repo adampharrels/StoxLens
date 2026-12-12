@@ -1,11 +1,15 @@
+import re
+from collections.abc import Mapping
 from dataclasses import asdict
+from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.schemas.valuation import AssumptionOut, DCFRequest, DCFResponse, HistoricalYearOut, ValuationInputsResponse
 from app.services.dcf import DCFInputError
+from app.services.excel_export import build_dcf_workbook
 from app.services.fundamentals import (
     CompanyFinancials,
     FundamentalsUnavailableError,
@@ -17,14 +21,17 @@ from app.services.market_data import MarketDataError, RateLimitError, TickerNotF
 from app.services.rate_limit import RateLimitExceeded, check_rate_limit
 from app.services.valuation import (
     Assumption,
+    AssumptionValue,
     InvalidAssumptionError,
     MissingAssumptionsError,
+    Valuation,
     default_assumptions,
     historical_years,
     value_company,
 )
 
 router = APIRouter()
+XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 def _assumptions_out(assumptions: dict[str, Assumption]) -> list[AssumptionOut]:
@@ -82,17 +89,39 @@ def refresh_valuation_inputs(ticker: str, request: Request, db: Session | None =
     return _inputs_response(ticker, financials)
 
 
-@router.post("/{ticker}/dcf", response_model=DCFResponse)
-def run_valuation(ticker: str, payload: DCFRequest, db: Session | None = Depends(get_db)) -> DCFResponse:
-    financials = load_company_financials(db, ticker)
+def _value_or_422(financials: CompanyFinancials | None, overrides: Mapping[str, AssumptionValue]) -> Valuation:
     try:
-        valuation = value_company(financials, payload.overrides)
+        return value_company(financials, overrides)
     except (MissingAssumptionsError, InvalidAssumptionError, DCFInputError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+
+@router.post("/{ticker}/dcf", response_model=DCFResponse)
+def run_valuation(ticker: str, payload: DCFRequest, db: Session | None = Depends(get_db)) -> DCFResponse:
+    financials = load_company_financials(db, ticker)
+    valuation = _value_or_422(financials, payload.overrides)
     return DCFResponse(
         ticker=ticker.upper(),
         currency=financials.currency if financials else "",
         assumptions=_assumptions_out(valuation.assumptions),
         result=valuation.result,
     )
+
+
+@router.post("/{ticker}/export")
+def export_valuation(ticker: str, payload: DCFRequest, db: Session | None = Depends(get_db)) -> Response:
+    # Runs the same validation and engine as /dcf, so the workbook always matches what the app shows.
+    financials = load_company_financials(db, ticker)
+    valuation = _value_or_422(financials, payload.overrides)
+    generated_at = datetime.now(UTC)
+    content = build_dcf_workbook(
+        ticker=ticker.upper(),
+        currency=financials.currency if financials else "",
+        assumptions=valuation.assumptions,
+        result=valuation.result,
+        financials=financials,
+        generated_at=generated_at,
+    )
+    safe_ticker = re.sub(r"[^A-Z0-9._-]", "", ticker.upper()) or "VALUATION"
+    filename = f"{safe_ticker}_DCF_{generated_at:%Y-%m-%d}.xlsx"
+    return Response(content, media_type=XLSX_MEDIA_TYPE, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
