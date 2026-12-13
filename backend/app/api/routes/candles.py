@@ -1,10 +1,14 @@
+import asyncio
 import os
 import re
 
 from fastapi import APIRouter, WebSocket
+from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketDisconnect
 
 from app.services.alpaca_stream import AlpacaStreamConfigError, stream_alpaca_bars
+from app.streaming.events import BarEvent, bar_message
+from app.streaming.gateway import BarHub, get_hub
 
 router = APIRouter()
 
@@ -50,6 +54,11 @@ async def websocket_candles(websocket: WebSocket) -> None:
         await websocket.close(code=1008)
         return
 
+    hub = get_hub()
+    if hub is not None:
+        await _stream_from_kafka(websocket, ticker, hub)
+        return
+
     client_key = _client_key(websocket)
     active_count = _active_streams_by_client.get(client_key, 0)
     if active_count >= _live_connection_limit():
@@ -79,3 +88,41 @@ async def websocket_candles(websocket: WebSocket) -> None:
             _active_streams_by_client.pop(client_key, None)
         else:
             _active_streams_by_client[client_key] = remaining
+
+
+def _stored_history(ticker: str) -> list[BarEvent]:
+    from app.db import session as db_session
+    from app.streaming.stores import recent_bars
+
+    if db_session.SessionLocal is None:
+        return []
+    with db_session.SessionLocal() as db:
+        return recent_bars(db, ticker)
+
+
+async def _stream_from_kafka(websocket: WebSocket, ticker: str, hub: BarHub) -> None:
+    """Send stored history from Postgres, then live bars from Kafka, until the browser disconnects."""
+    queue = hub.subscribe(ticker)
+    # The browser never sends anything; this read finishes only when it disconnects.
+    disconnected = asyncio.ensure_future(websocket.receive_text())
+    try:
+        await websocket.send_json({"type": "status", "ticker": ticker, "message": "Connected to the StoxLens live stream."})
+        history = await run_in_threadpool(_stored_history, ticker)
+        for bar in history:
+            await websocket.send_json(bar_message(bar))
+        await websocket.send_json(
+            {"type": "status", "ticker": ticker, "message": f"Loaded {len(history)} stored bars. Waiting for the next bar."}
+        )
+        while True:
+            next_bar = asyncio.ensure_future(queue.get())
+            done, _ = await asyncio.wait({next_bar, disconnected}, return_when=asyncio.FIRST_COMPLETED)
+            if disconnected in done:
+                next_bar.cancel()
+                return
+            await websocket.send_json(bar_message(next_bar.result()))
+    except WebSocketDisconnect:
+        return
+    finally:
+        hub.unsubscribe(ticker, queue)
+        if not disconnected.done():
+            disconnected.cancel()

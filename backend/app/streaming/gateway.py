@@ -1,0 +1,136 @@
+"""Fan live bars from Kafka out to the browser WebSockets of the live chart.
+
+One Kafka consumer per web-server process reads every partition of the bars topic and hands each bar to
+the chart tabs watching that ticker. It reads from the newest message and never commits offsets: a live
+chart has nothing to resume, and a tab's history comes from the bar store (Postgres) instead.
+
+It assigns partitions directly rather than joining a consumer group, because every web-server process
+needs every bar; in a group, Kafka would split the partitions between processes.
+
+confluent-kafka's poll is blocking, so the consumer runs on a background thread and passes bars to the
+asyncio event loop with call_soon_threadsafe.
+"""
+
+import asyncio
+import logging
+import threading
+from collections.abc import Callable
+from typing import Any, Protocol
+
+from confluent_kafka import OFFSET_END, TopicPartition
+
+from app.streaming.config import KafkaSettings
+from app.streaming.events import BarEvent, decode_bar
+
+logger = logging.getLogger(__name__)
+
+
+class HubConsumer(Protocol):
+    def list_topics(self, *args: Any, **kwargs: Any) -> Any: ...
+
+    def assign(self, *args: Any, **kwargs: Any) -> None: ...
+
+    def consume(self, *args: Any, **kwargs: Any) -> list[Any]: ...
+
+    def close(self) -> None: ...
+
+
+def gateway_consumer_config(settings: KafkaSettings) -> dict[str, str | bool]:
+    return {
+        "bootstrap.servers": settings.bootstrap_servers,
+        # Required by the client, but unused: the gateway assigns partitions itself and never commits.
+        "group.id": f"{settings.client_id}-gateway",
+        "client.id": f"{settings.client_id}-gateway",
+        "enable.auto.commit": False,
+    }
+
+
+class BarHub:
+    def __init__(self, consumer_factory: Callable[[], HubConsumer], topic: str, *, queue_size: int = 200) -> None:
+        self._consumer_factory = consumer_factory
+        self._topic = topic
+        self._queue_size = queue_size
+        self._subscribers: dict[str, set[asyncio.Queue[BarEvent]]] = {}
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def subscribe(self, ticker: str) -> asyncio.Queue[BarEvent]:
+        queue: asyncio.Queue[BarEvent] = asyncio.Queue(maxsize=self._queue_size)
+        self._subscribers.setdefault(ticker.upper(), set()).add(queue)
+        return queue
+
+    def unsubscribe(self, ticker: str, queue: asyncio.Queue[BarEvent]) -> None:
+        queues = self._subscribers.get(ticker.upper())
+        if queues is None:
+            return
+        queues.discard(queue)
+        if not queues:
+            self._subscribers.pop(ticker.upper(), None)
+
+    def dispatch(self, bar: BarEvent) -> None:
+        """Deliver a bar to every subscriber of its ticker. Runs on the event loop."""
+        for queue in self._subscribers.get(bar.ticker, set()):
+            if queue.full():
+                # A slow tab drops its oldest bar instead of making the whole hub wait for it.
+                queue.get_nowait()
+            queue.put_nowait(bar)
+
+    async def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="kafka-bar-hub", daemon=True)
+        self._thread.start()
+
+    async def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            await asyncio.to_thread(self._thread.join, 5)
+            self._thread = None
+
+    def _run(self) -> None:
+        consumer = self._consumer_factory()
+        try:
+            partitions = self._wait_for_partitions(consumer)
+            if partitions is None:
+                return
+            consumer.assign([TopicPartition(self._topic, partition, OFFSET_END) for partition in partitions])
+            logger.info("Live chart gateway reading %d partitions of %s", len(partitions), self._topic)
+            while not self._stop.is_set():
+                for message in consumer.consume(num_messages=100, timeout=0.5):
+                    if message.error() is not None:
+                        continue
+                    try:
+                        bar = decode_bar(message.value())
+                    except (ValueError, TypeError, KeyError):
+                        continue  # the bar store dead-letters these; the chart just skips them
+                    if self._loop is not None:
+                        self._loop.call_soon_threadsafe(self.dispatch, bar)
+        except Exception:
+            logger.exception("Live chart gateway stopped unexpectedly")
+        finally:
+            consumer.close()
+
+    def _wait_for_partitions(self, consumer: HubConsumer) -> list[int] | None:
+        # The web server can start before the ingestor has created the topic, so keep checking.
+        while not self._stop.is_set():
+            try:
+                topic = consumer.list_topics(self._topic, timeout=5).topics.get(self._topic)
+                if topic is not None and topic.error is None and topic.partitions:
+                    return sorted(topic.partitions)
+            except Exception as exc:
+                logger.warning("Waiting for Kafka: %s", exc)
+            self._stop.wait(5)
+        return None
+
+
+_hub: BarHub | None = None
+
+
+def get_hub() -> BarHub | None:
+    return _hub
+
+
+def set_hub(hub: BarHub | None) -> None:
+    global _hub
+    _hub = hub
