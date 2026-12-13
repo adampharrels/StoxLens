@@ -1,7 +1,7 @@
 import asyncio
 import json
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 import websockets
@@ -72,16 +72,26 @@ def parse_alpaca_bar(message: dict[str, Any]) -> dict[str, str | float | int] | 
     }
 
 
-async def stream_alpaca_bars(ticker: str) -> AsyncIterator[dict[str, Any]]:
+async def stream_alpaca_events(symbols: Sequence[str]) -> AsyncIterator[dict[str, Any]]:
+    """Open one Alpaca connection for several symbols and yield status, error and bar events.
+
+    Free Alpaca accounts allow a single stream connection, so the Kafka ingestor subscribes to the whole
+    watchlist here once. Status and error events carry the subscribed symbols, comma-separated, in "ticker".
+    """
     key_id = _alpaca_key_id()
     secret_key = _alpaca_secret_key()
     if not key_id or not secret_key:
         raise AlpacaStreamConfigError("Set ALPACA_API_KEY_ID and ALPACA_API_SECRET_KEY to enable live candles.")
 
-    symbol = ticker.upper()
+    tickers = [symbol.upper() for symbol in symbols]
+    if not tickers:
+        raise AlpacaStreamConfigError("At least one symbol is required to open an Alpaca stream.")
+    label = ",".join(tickers)
+    source = f"alpaca_{alpaca_feed()}"
+
     # Keep Alpaca credentials server-side; browsers only connect to the FastAPI WebSocket proxy.
     async with websockets.connect(alpaca_stream_url()) as alpaca:
-        yield {"type": "status", "ticker": symbol, "message": f"Connected to Alpaca {alpaca_feed()} stream."}
+        yield {"type": "status", "ticker": label, "message": f"Connected to Alpaca {alpaca_feed()} stream."}
         await alpaca.send(json.dumps({"action": "auth", "key": key_id, "secret": secret_key}))
         authenticated = False
 
@@ -92,53 +102,47 @@ async def stream_alpaca_bars(ticker: str) -> AsyncIterator[dict[str, Any]]:
             except TimeoutError:
                 yield {
                     "type": "error",
-                    "ticker": symbol,
+                    "ticker": label,
                     "message": "Alpaca did not confirm authentication before the timeout.",
-                    "source": f"alpaca_{alpaca_feed()}",
+                    "source": source,
                 }
                 return
 
-            messages = json.loads(raw_message)
-            if isinstance(messages, dict):
-                messages = [messages]
-
-            for message in messages:
+            for message in _messages(raw_message):
                 if message.get("T") == "error":
-                    code = message.get("code")
-                    yield {
-                        "type": "error",
-                        "ticker": symbol,
-                        "message": public_alpaca_stream_error(code),
-                        "code": code,
-                        "source": f"alpaca_{alpaca_feed()}",
-                    }
+                    yield _error_event(label, message.get("code"), source)
                     return
                 if message.get("T") == "success" and message.get("msg") == "authenticated":
                     authenticated = True
-                    yield {"type": "status", "ticker": symbol, "message": "Authenticated with Alpaca."}
+                    yield {"type": "status", "ticker": label, "message": "Authenticated with Alpaca."}
                     break
 
-        await alpaca.send(json.dumps({"action": "subscribe", "bars": [symbol]}))
-        yield {"type": "status", "ticker": symbol, "message": f"Subscribed to {symbol} minute bars. Waiting for the next bar."}
+        await alpaca.send(json.dumps({"action": "subscribe", "bars": tickers}))
+        yield {"type": "status", "ticker": label, "message": f"Subscribed to {label} minute bars. Waiting for the next bar."}
 
+        wanted = set(tickers)
         async for raw_message in alpaca:
-            messages = json.loads(raw_message)
-            if isinstance(messages, dict):
-                messages = [messages]
-
-            for message in messages:
+            for message in _messages(raw_message):
                 if message.get("T") == "error":
-                    code = message.get("code")
-                    yield {
-                        "type": "error",
-                        "ticker": symbol,
-                        "message": public_alpaca_stream_error(code),
-                        "code": code,
-                        "source": f"alpaca_{alpaca_feed()}",
-                    }
+                    yield _error_event(label, message.get("code"), source)
                     return
 
                 bar = parse_alpaca_bar(message)
-                if bar and bar["ticker"] == symbol:
+                if bar and bar["ticker"] in wanted:
                     # Alpaca minute bars may be sparse outside active US market trading.
                     yield bar
+
+
+async def stream_alpaca_bars(ticker: str) -> AsyncIterator[dict[str, Any]]:
+    """Single-ticker stream for the live candle chart."""
+    async for event in stream_alpaca_events([ticker]):
+        yield event
+
+
+def _messages(raw_message: str | bytes) -> list[dict[str, Any]]:
+    messages = json.loads(raw_message)
+    return [messages] if isinstance(messages, dict) else messages
+
+
+def _error_event(label: str, code: object | None, source: str) -> dict[str, Any]:
+    return {"type": "error", "ticker": label, "message": public_alpaca_stream_error(code), "code": code, "source": source}
