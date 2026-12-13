@@ -23,6 +23,7 @@ The app is built as an internal analyst tool, not a marketing site. The frontend
 - "What changed since last check" summaries for score, severity, moving-average status, and new trigger reasons
 - Saved daily price history fetched from Alpha Vantage when configured
 - Live minute candlestick chart through an Alpaca WebSocket backend proxy
+- Optional Kafka streaming pipeline: one Alpaca connection fanned out to a minute-bar store, intraday alerts and the live chart
 - Momentum, trend, volatility, drawdown, RSI, and volume-trend signals
 - News-aware triage using Alpha Vantage news sentiment plus deterministic relevance rules
 - Optional structured research brief generation
@@ -38,6 +39,7 @@ backend/
   app/
     api/routes/        FastAPI route handlers
     services/          market data, signals, LLM, reports
+    streaming/         Kafka ingestor, consumers, alert processor, replay tool
     db/                SQLAlchemy models and session setup
     schemas/           Pydantic response models
   requirements.txt
@@ -211,6 +213,11 @@ GET  /api/compare
 GET  /api/triage
 POST /api/triage/run
 GET  /api/news/{ticker}
+GET  /api/valuation/{ticker}/inputs
+POST /api/valuation/{ticker}/refresh
+POST /api/valuation/{ticker}/dcf
+POST /api/valuation/{ticker}/export
+GET  /api/alerts/intraday
 WS   /ws/candles?ticker={ticker}
 ```
 
@@ -258,6 +265,73 @@ The goal is not to predict price direction. The goal is to answer:
 Which watchlist stocks deserve attention today, and why?
 ```
 
+## Streaming With Kafka
+
+Optional. Without Kafka the app works exactly as described above.
+
+Alpaca's free plan allows one live market-data connection, so a second live chart tab used to fail. With
+streaming on, one ingestor holds that connection and publishes every bar to Kafka, and independent
+consumers read the same stream:
+
+```text
+Alpaca ──(1 connection)──> ingestor ──> market.bars.1m (6 partitions, keyed by ticker, kept 7 days)
+                                          ├─> bar-store        ──> Postgres minute_bars
+                                          ├─> intraday-alerts  ──> alerts.intraday ──> alert-store ──> Postgres ──> Today page
+                                          └─> chart gateway    ──> any number of live chart tabs
+              unreadable messages ──> market.bars.dlq
+```
+
+| Topic | Key | Partitions | Retention | Written by |
+| --- | --- | --- | --- | --- |
+| `market.bars.1m` | ticker | 6 | 7 days | ingestor |
+| `alerts.intraday` | ticker | 6 | 30 days | intraday-alerts |
+| `market.bars.dlq` | original key | 1 | 30 days | any consumer |
+
+| Consumer | Group | What it does |
+| --- | --- | --- |
+| `app.streaming.bar_store` | `bar-store` | Upserts bars into `minute_bars` on (ticker, minute) |
+| `app.streaming.alerts` | `intraday-alerts` | Keeps the last 30 bars per ticker in memory; flags volume spikes and abnormal one-minute moves |
+| `app.streaming.alert_store` | `alert-store` | Inserts alerts into `intraday_alerts`, ignoring repeats by alert id |
+| chart gateway (in the web server) | none | Reads every partition from the newest message and pushes bars to chart tabs |
+
+Delivery guarantees:
+
+- Producers use `acks=all` and idempotence, so a retried send never writes a bar twice.
+- Consumers commit offsets only after their batch is stored, so a crash means the batch is read again
+  (at-least-once). Every write is idempotent on a natural key, so a second delivery changes nothing.
+- A message that can never be read (bad JSON, unknown schema version) goes to `market.bars.dlq` with
+  headers recording its source and the error, and the consumer moves on. A temporary failure such as the
+  database being down stops the consumer without committing, and the restart retries the batch.
+- The alert processor writes only to Kafka; `alert-store` turns the topic into a table. Writing to Kafka
+  and Postgres from one process would risk the two disagreeing after a crash.
+
+Run it with Docker Compose:
+
+```bash
+KAFKA_BOOTSTRAP_SERVERS=kafka:9092 docker compose --profile streaming up --build
+```
+
+This adds Kafka (KRaft mode, no ZooKeeper), Kafka UI at http://localhost:8080 (topics, messages,
+consumer-group lag), the ingestor and the three consumers. The ingestor streams the US tickers on the
+watchlist. Outside US market hours, set `ALPACA_DATA_FEED=test` and `STREAM_TICKERS=FAKEPACA` to use
+Alpaca's always-on test stream.
+
+To run the workers on your machine against the Compose broker, use `KAFKA_BOOTSTRAP_SERVERS=localhost:9094`
+and start each with `python -m app.streaming.ingestor`, `python -m app.streaming.bar_store`,
+`python -m app.streaming.alerts` and `python -m app.streaming.alert_store`.
+
+Replay: Kafka keeps messages after they are read, so a stopped consumer group can be rewound and will
+re-process history when it restarts, for example to try new alert rules on last week's bars:
+
+```bash
+docker compose --profile streaming stop intraday-alerts
+docker compose --profile streaming run --rm intraday-alerts \
+  python -m app.streaming.replay --group intraday-alerts --since 2026-12-11T14:30:00Z
+docker compose --profile streaming start intraday-alerts
+```
+
+Add `--dry-run` to see the new offsets without moving them, or use `--from-beginning`.
+
 ## Testing And CI
 
 Backend checks:
@@ -271,6 +345,13 @@ python -m pytest --cov=app
 ```
 
 CI fails if backend coverage drops below 65%.
+
+Kafka integration tests in `backend/tests/integration` run against a real broker when
+`KAFKA_TEST_BOOTSTRAP_SERVERS` is set (CI starts one as a service container), and are skipped otherwise:
+
+```bash
+KAFKA_TEST_BOOTSTRAP_SERVERS=localhost:9094 python -m pytest tests/integration
+```
 
 Frontend checks:
 
