@@ -290,7 +290,7 @@ Alpaca ──(1 connection)──> ingestor ──> market.bars.1m (6 partitions
 | Consumer | Group | What it does |
 | --- | --- | --- |
 | `app.streaming.bar_store` | `bar-store` | Upserts bars into `minute_bars` on (ticker, minute) |
-| `app.streaming.alerts` | `intraday-alerts` | Keeps the last 30 bars per ticker in memory; flags volume spikes and abnormal one-minute moves |
+| `app.streaming.alerts` | `intraday-alerts` | Keeps the last 30 bars per ticker in memory (rebuilt from Kafka on restart); flags volume spikes and abnormal one-minute moves |
 | `app.streaming.alert_store` | `alert-store` | Inserts alerts into `intraday_alerts`, ignoring repeats by alert id |
 | chart gateway (in the web server) | none | Reads every partition from the newest message and pushes bars to chart tabs |
 
@@ -313,13 +313,16 @@ KAFKA_BOOTSTRAP_SERVERS=kafka:9092 docker compose --profile streaming up --build
 
 This adds Kafka (KRaft mode, no ZooKeeper), Kafka UI at http://localhost:8080 (topics, messages,
 consumer-group lag), the ingestor and the three consumers. The ingestor streams the US tickers on the
-watchlist. Outside US market hours, set `ALPACA_DATA_FEED=test` and `STREAM_TICKERS=FAKEPACA` to use
-Alpaca's always-on test stream.
+watchlist. It reads the watchlist when it starts, so run `docker compose --profile streaming restart ingestor`
+after adding or removing tickers. Outside US market hours, set `ALPACA_DATA_FEED=test` and
+`STREAM_TICKERS=FAKEPACA` to use Alpaca's always-on test stream.
 
 To run the workers on your machine against the Compose broker, use `KAFKA_BOOTSTRAP_SERVERS=localhost:9094`
 and start each with `python -m app.streaming.ingestor`, `python -m app.streaming.bar_store`,
 `python -m app.streaming.alerts` and `python -m app.streaming.alert_store`. Like the web server, they read
-the repo's `.env`; variables set in the shell take priority.
+the repo's `.env`; variables set in the shell take priority. `bar_store` and `alert_store` also need Postgres:
+Compose sets `DATABASE_URL` only inside its containers, so set it in `.env` to a database your machine can
+reach, such as `postgresql://stoxlens:stoxlens@localhost:5432/stoxlens`.
 
 Without Docker, `scripts/kafka-local.sh` runs the same single-node Kafka on `localhost:9092`. It needs
 Java 17 or newer, downloads Kafka into `~/kafka` on the first run (checksum-verified), and keeps messages
