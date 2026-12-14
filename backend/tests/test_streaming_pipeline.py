@@ -17,7 +17,7 @@ from app.db.models import Base
 from app.db.session import get_db
 from app.main import app
 from app.streaming import gateway
-from app.streaming.alerts import IntradayAlertDetector, process_bars
+from app.streaming.alerts import IntradayAlertDetector, process_bars, warm_up
 from app.streaming.config import DEAD_LETTER_TOPIC
 from app.streaming.consumer import DeadLetterQueue, run_consumer
 from app.streaming.events import AlertEvent, BarEvent, decode_bar, encode_alert, encode_bar
@@ -35,8 +35,10 @@ def _bar(minute: int, *, ticker: str = "MSFT", close: float = 100.0, volume: int
 
 
 class _Message:
-    def __init__(self, value: bytes | None, *, offset: int = 0, key: bytes | None = b"MSFT", error: Any = None) -> None:
-        self._value, self._offset, self._key, self._error = value, offset, key, error
+    def __init__(
+        self, value: bytes | None, *, offset: int = 0, key: bytes | None = b"MSFT", error: Any = None, partition: int = 3
+    ) -> None:
+        self._value, self._offset, self._key, self._error, self._partition = value, offset, key, error, partition
 
     def error(self) -> Any:
         return self._error
@@ -54,7 +56,7 @@ class _Message:
         return "market.bars.1m"
 
     def partition(self) -> int:
-        return 3
+        return self._partition
 
     def offset(self) -> int:
         return self._offset
@@ -88,17 +90,27 @@ class _Consumer:
 
 
 class _Producer:
-    def __init__(self, unconfirmed: int = 0) -> None:
+    """`unconfirmed`: messages still queued after flush. `delivery_error`: what the broker answers for each one;
+    a failed message leaves the queue too, so flush alone cannot tell success from failure."""
+
+    def __init__(self, unconfirmed: int = 0, delivery_error: Any = None) -> None:
         self.produced: list[dict[str, Any]] = []
         self.unconfirmed = unconfirmed
+        self.delivery_error = delivery_error
+        self._callbacks: list[Any] = []
 
     def produce(self, topic: str, **kwargs: Any) -> None:
         self.produced.append({"topic": topic, **kwargs})
+        if kwargs.get("on_delivery") is not None:
+            self._callbacks.append(kwargs["on_delivery"])
 
     def poll(self, timeout: float = 0) -> int:
         return 0
 
     def flush(self, timeout: float = 0) -> int:
+        callbacks, self._callbacks = self._callbacks, []
+        for callback in callbacks:
+            callback(self.delivery_error, None)
         return self.unconfirmed
 
 
@@ -171,6 +183,41 @@ def test_poison_messages_are_not_skipped_until_the_dead_letter_write_is_confirme
         run_consumer(consumer, ["market.bars.1m"], decode_bar, lambda bars: None, dlq, stop=stop)
 
     assert consumer.commits == 0
+
+
+def test_a_failed_dead_letter_write_blocks_the_commit_even_with_an_empty_queue() -> None:
+    stop = threading.Event()
+    consumer = _Consumer([[_Message(b"garbage")]], stop)
+    dlq = DeadLetterQueue(_Producer(unconfirmed=0, delivery_error="Message timed out"), DEAD_LETTER_TOPIC)
+
+    with pytest.raises(RuntimeError, match="not confirmed"):
+        run_consumer(consumer, ["market.bars.1m"], decode_bar, lambda bars: None, dlq, stop=stop)
+
+    assert consumer.commits == 0
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"timestamp": "invalid"},
+        {"close": "100.5"},
+        {"volume": 1.5},
+        {"schema_version": 1e400},  # parses to infinity
+    ],
+    ids=["bad-timestamp", "string-price", "fractional-volume", "infinite-version"],
+)
+def test_messages_with_invalid_fields_are_dead_lettered_instead_of_crashing_later(change: dict[str, Any]) -> None:
+    stop = threading.Event()
+    producer = _Producer()
+    handled: list[BarEvent] = []
+    raw = json.dumps({**json.loads(encode_bar(_bar(1))[1]), **change}).encode()
+    consumer = _Consumer([[_Message(raw, offset=7), _encoded(_bar(2), 8)]], stop)
+
+    stats = run_consumer(consumer, ["market.bars.1m"], decode_bar, handled.extend, DeadLetterQueue(producer, DEAD_LETTER_TOPIC), stop=stop)
+
+    assert [bar.timestamp for bar in handled] == [_bar(2).timestamp]
+    assert (stats.dead_lettered, consumer.commits) == (1, 1)
+    assert producer.produced[0]["value"] == raw
 
 
 @pytest.mark.parametrize(
@@ -286,6 +333,16 @@ def test_abnormal_one_minute_move_is_flagged() -> None:
     assert alerts[0].detail.startswith("Price moved +1.20% in one minute")
 
 
+def test_a_jump_across_a_gap_is_not_called_a_one_minute_move() -> None:
+    detector = IntradayAlertDetector()
+    _feed(detector, _quiet_history())
+
+    # The next bar comes an hour later (a pause in trading), 1.2% above the last close.
+    assert detector.observe(_bar(85, close=101.2)) == []
+    # Contiguous minutes after the gap are judged normally again.
+    assert [alert.code for alert in detector.observe(_bar(86, close=102.5))] == ["abnormal_move"]
+
+
 def test_redelivered_or_late_bars_do_not_count_twice() -> None:
     detector = IntradayAlertDetector()
     history = _quiet_history()
@@ -311,6 +368,75 @@ def test_alerts_must_be_confirmed_before_the_batch_counts_as_done() -> None:
 
     with pytest.raises(RuntimeError, match="not confirmed"):
         process_bars(IntradayAlertDetector(), AlertPublisher(_Producer(unconfirmed=1), "alerts.intraday"), bars)
+
+
+def test_an_alert_kafka_rejected_fails_the_batch_but_not_later_batches() -> None:
+    producer = _Producer(unconfirmed=0, delivery_error="Broker: Not enough in-sync replicas")
+    publisher = AlertPublisher(producer, "alerts.intraday")
+    detector = IntradayAlertDetector()
+
+    with pytest.raises(RuntimeError, match="not confirmed"):
+        process_bars(detector, publisher, [*_quiet_history(), _bar(25, volume=5_000)])
+
+    producer.delivery_error = None
+    assert process_bars(detector, publisher, [_bar(26, volume=6_000)]) == 1  # the earlier failure is not held against it
+
+
+class _WarmUpConsumer:
+    def __init__(self, committed: dict[int, int], watermarks: dict[int, tuple[int, int]], messages: list[_Message]) -> None:
+        self.committed_offsets, self.watermarks, self.messages = committed, watermarks, messages
+        self.assigned: list[tuple[int, int]] = []
+
+    def list_topics(self, topic: str, timeout: float = 10) -> Any:
+        return type("Metadata", (), {"topics": {topic: _TopicMeta(sorted(self.committed_offsets))}})()
+
+    def committed(self, partitions: list[TopicPartition], timeout: float = 10) -> list[TopicPartition]:
+        return [TopicPartition(item.topic, item.partition, self.committed_offsets[item.partition]) for item in partitions]
+
+    def get_watermark_offsets(self, partition: TopicPartition, timeout: float = 10) -> tuple[int, int]:
+        return self.watermarks[partition.partition]
+
+    def assign(self, partitions: list[TopicPartition]) -> None:
+        self.assigned = [(item.partition, item.offset) for item in partitions]
+
+    def consume(self, num_messages: int = 1, timeout: float = 1) -> list[_Message]:
+        starts = dict(self.assigned)
+        batch = [m for m in self.messages if m.partition() in starts and m.offset() >= starts[m.partition()]]
+        self.messages = []
+        return batch
+
+
+def _partition_log(bars: list[BarEvent], partition: int = 0) -> list[_Message]:
+    return [_Message(encode_bar(bar)[1], offset=offset, partition=partition) for offset, bar in enumerate(bars)]
+
+
+def test_restart_rebuilds_detector_state_so_a_redelivered_batch_still_alerts() -> None:
+    # Offsets 0-24 were processed and committed; offset 25 (a volume spike) failed before its commit.
+    spike = _bar(25, volume=5_000)
+    log = _partition_log([*_quiet_history(), spike])
+    consumer = _WarmUpConsumer(committed={0: 25, 1: -1}, watermarks={0: (0, 26), 1: (0, 0)}, messages=log)
+    detector = IntradayAlertDetector()
+
+    replayed = warm_up(detector, consumer, "market.bars.1m")
+
+    assert replayed == 25  # stops at the committed offset; the spike is left for the normal loop
+    assert consumer.assigned == [(0, 0)]  # partition 1 was never committed, so the group reads it from the start anyway
+    assert [alert.code for alert in detector.observe(spike)] == ["volume_spike"]
+
+
+def test_warm_up_reads_only_a_bounded_tail_of_each_partition() -> None:
+    log = _partition_log(_quiet_history())
+    consumer = _WarmUpConsumer(committed={0: 25}, watermarks={0: (0, 25)}, messages=log)
+
+    assert warm_up(IntradayAlertDetector(), consumer, "market.bars.1m", messages_per_partition=10) == 10
+    assert consumer.assigned == [(0, 15)]
+
+
+def test_warm_up_does_nothing_for_a_group_that_has_never_committed() -> None:
+    consumer = _WarmUpConsumer(committed={0: -1001}, watermarks={0: (0, 25)}, messages=_partition_log(_quiet_history()))
+
+    assert warm_up(IntradayAlertDetector(), consumer, "market.bars.1m") == 0
+    assert consumer.assigned == []
 
 
 # --- replay ---------------------------------------------------------------------------------------
@@ -350,6 +476,20 @@ def test_replay_finds_the_first_offset_at_or_after_a_time_in_every_partition() -
     assert [(item.partition, item.offset) for item in offsets] == [(0, 120), (1, 300)]
 
 
+def test_replay_does_not_skip_a_message_that_arrives_during_the_lookup() -> None:
+    class Arriving(_ReplayConsumer):
+        def offsets_for_times(self, partitions: list[TopicPartition], timeout: float = 10) -> list[TopicPartition]:
+            found = super().offsets_for_times(partitions, timeout)
+            self.watermarks = {0: (0, 1)}  # a new message lands at offset 0 right after the lookup
+            return found
+
+    consumer = Arriving([0], found={0: -1}, watermarks={0: (0, 0)})
+
+    offsets = replay_offsets(consumer, "market.bars.1m", since=datetime(2026, 12, 11, tzinfo=UTC))
+
+    assert [(item.partition, item.offset) for item in offsets] == [(0, 0)]
+
+
 def test_replay_from_the_beginning_uses_the_oldest_retained_offsets() -> None:
     consumer = _ReplayConsumer([0, 1], found={}, watermarks={0: (40, 500), 1: (0, 300)})
 
@@ -383,6 +523,15 @@ def test_hub_delivers_bars_only_to_tabs_watching_that_ticker() -> None:
     asyncio.run(scenario())
 
 
+def test_hub_remembers_the_latest_bars_of_each_ticker() -> None:
+    hub = BarHub(lambda: None, "market.bars.1m", recent_size=2)  # type: ignore[arg-type, return-value]
+    for minute in range(4):
+        hub.dispatch(_bar(minute))
+
+    assert [bar.timestamp[11:16] for bar in hub.recent("msft")] == ["15:02", "15:03"]
+    assert hub.recent("AAPL") == []
+
+
 class _HubConsumer:
     def __init__(self, messages: list[_Message]) -> None:
         self.messages = messages
@@ -404,7 +553,8 @@ class _HubConsumer:
 
 
 def test_hub_reads_every_partition_from_the_newest_message() -> None:
-    consumer = _HubConsumer([_Message(b"bad"), _encoded(_bar(7))])
+    infinite_version = json.dumps({**json.loads(encode_bar(_bar(6))[1]), "schema_version": 1e400}).encode()
+    consumer = _HubConsumer([_Message(b"bad"), _Message(infinite_version), _encoded(_bar(7))])
 
     async def scenario() -> str:
         hub = BarHub(lambda: consumer, "market.bars.1m")
@@ -420,13 +570,19 @@ def test_hub_reads_every_partition_from_the_newest_message() -> None:
 
 
 class _FakeHub:
-    def __init__(self) -> None:
+    def __init__(self, recent: list[int] | None = None, queued: list[int] | None = None) -> None:
         self.unsubscribed: list[str] = []
+        self._recent = recent or []
+        self._queued = [5] if queued is None else queued
 
     def subscribe(self, ticker: str) -> asyncio.Queue[BarEvent]:
         queue: asyncio.Queue[BarEvent] = asyncio.Queue()
-        queue.put_nowait(_bar(5, ticker=ticker))
+        for minute in self._queued:
+            queue.put_nowait(_bar(minute, ticker=ticker))
         return queue
+
+    def recent(self, ticker: str) -> list[BarEvent]:
+        return [_bar(minute, ticker=ticker) for minute in self._recent]
 
     def unsubscribe(self, ticker: str, queue: object) -> None:
         self.unsubscribed.append(ticker)
@@ -441,7 +597,7 @@ def test_chart_websocket_sends_stored_history_then_live_bars_from_kafka(monkeypa
         messages = [socket.receive_json() for _ in range(5)]
 
     assert [message["type"] for message in messages] == ["status", "bar", "bar", "status", "bar"]
-    assert messages[3]["message"] == "Loaded 2 stored bars. Waiting for the next bar."
+    assert messages[3]["message"] == "Loaded 2 recent bars. Waiting for the next bar."
     assert messages[4] == {
         "type": "bar",
         "ticker": "MSFT",
@@ -456,6 +612,29 @@ def test_chart_websocket_sends_stored_history_then_live_bars_from_kafka(monkeypa
         "source": "alpaca_iex",
     }
     assert hub.unsubscribed == ["MSFT"]
+
+
+def test_chart_history_includes_bars_the_store_has_not_saved_yet_and_sends_each_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The store has 3-4; the gateway already passed on 4-5; the queue then repeats 5 and brings 6.
+    monkeypatch.setattr(gateway, "_hub", _FakeHub(recent=[4, 5], queued=[5, 6]))
+    monkeypatch.setattr(candles_route, "_stored_history", lambda ticker: [_bar(3, ticker=ticker), _bar(4, ticker=ticker)])
+
+    with TestClient(app).websocket_connect("/ws/candles?ticker=msft") as socket:
+        messages = [socket.receive_json() for _ in range(6)]
+
+    bars = [message["timestamp"][11:16] for message in messages if message["type"] == "bar"]
+    assert bars == ["15:03", "15:04", "15:05", "15:06"]
+    assert messages[4]["message"] == "Loaded 3 recent bars. Waiting for the next bar."
+
+
+def test_chart_says_why_a_ticker_has_no_bars(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gateway, "_hub", _FakeHub(queued=[]))
+    monkeypatch.setattr(candles_route, "_stored_history", lambda ticker: [])
+
+    with TestClient(app).websocket_connect("/ws/candles?ticker=aapl") as socket:
+        messages = [socket.receive_json() for _ in range(2)]
+
+    assert messages[1]["message"].startswith("No bars for AAPL yet. The live stream carries the tickers the ingestor streams")
 
 
 # --- intraday alerts API --------------------------------------------------------------------------

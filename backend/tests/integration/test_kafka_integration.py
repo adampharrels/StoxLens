@@ -20,7 +20,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.db import models
 from app.db.models import Base
-from app.streaming.alerts import IntradayAlertDetector, process_bars
+from app.streaming.alerts import IntradayAlertDetector, process_bars, warm_up
 from app.streaming.config import KafkaSettings
 from app.streaming.consumer import DeadLetterQueue, consumer_config, run_consumer
 from app.streaming.events import BarEvent, decode_alert, decode_bar
@@ -193,6 +193,32 @@ def test_bars_flow_through_the_alert_processor_into_the_alert_store(settings: Ka
 
     assert [alert.code for alert in stored] == ["volume_spike"]
     assert db.scalar(select(models.IntradayAlert.alert_id)) == "MSFT:2026-12-11T15:25:00Z:volume_spike"
+
+
+def test_a_restarted_alert_processor_rebuilds_its_state_and_still_alerts_on_the_failed_batch(settings: KafkaSettings) -> None:
+    quiet = [_bar(minute, close=100.0 if minute % 2 == 0 else 100.1) for minute in range(25)]
+    _publish(settings, [*quiet, _bar(25, volume=5_000)])
+    partition = _read_all(settings, settings.bars_topic, expected=26)[0].partition()
+    group = f"{settings.client_id}-alerts"
+    # The previous run committed the 25 quiet bars, then died while publishing the spike's alert.
+    committer = Consumer({"bootstrap.servers": BOOTSTRAP, "group.id": group, "enable.auto.commit": False})
+    committer.commit(offsets=[TopicPartition(settings.bars_topic, partition, 25)], asynchronous=False)
+    committer.close()
+
+    detector = IntradayAlertDetector()  # a fresh process: empty memory
+    reader = Consumer(consumer_config(settings, group, role="it-warmup"))
+    try:
+        assert warm_up(detector, reader, settings.bars_topic) == 25
+    finally:
+        reader.close()
+    publisher = AlertPublisher(Producer(producer_config(settings, role="it-alerts")), settings.alerts_topic)
+    _, redelivered = _consume_group(
+        settings, group, settings.bars_topic, decode_bar, lambda bars: process_bars(detector, publisher, bars), until=1
+    )
+
+    assert [bar.timestamp for bar in redelivered] == [_bar(25).timestamp]
+    alerts = _read_all(settings, settings.alerts_topic, expected=1)
+    assert [decode_alert(message.value()).code for message in alerts] == ["volume_spike"]
 
 
 def test_live_chart_gateway_streams_new_bars_to_subscribers(settings: KafkaSettings) -> None:

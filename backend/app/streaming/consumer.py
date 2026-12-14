@@ -22,12 +22,12 @@ from typing import Any, Protocol
 from confluent_kafka import KafkaError, KafkaException
 
 from app.streaming.config import KafkaSettings
-from app.streaming.events import UnsupportedSchemaError
+from app.streaming.events import DECODE_ERRORS
 from app.streaming.producer import ProducerLike
 
 logger = logging.getLogger(__name__)
 
-POISON_ERRORS = (ValueError, TypeError, KeyError, UnsupportedSchemaError)
+POISON_ERRORS = DECODE_ERRORS
 # Commit failures caused by a rebalance: the partitions moved, and their new owner will redeliver the batch.
 REBALANCE_ERROR_CODES = {
     KafkaError.REBALANCE_IN_PROGRESS,
@@ -68,6 +68,7 @@ class DeadLetterQueue:
         self._producer = producer
         self._topic = topic
         self.sent = 0
+        self._failed = 0
 
     def send(self, message: Any, reason: str) -> None:
         headers = list(message.headers() or [])
@@ -75,12 +76,26 @@ class DeadLetterQueue:
             ("dlq-reason", reason[:500].encode()),
             ("dlq-source", f"{message.topic()}/{message.partition()}/{message.offset()}".encode()),
         ]
-        self._producer.produce(self._topic, key=message.key(), value=message.value(), headers=headers)
+        self._producer.produce(
+            self._topic, key=message.key(), value=message.value(), headers=headers, on_delivery=self._on_delivery
+        )
         self._producer.poll(0)
         self.sent += 1
 
-    def flush(self, timeout_seconds: float = 30) -> int:
-        return self._producer.flush(timeout_seconds)
+    def confirm(self, timeout_seconds: float = 30) -> bool:
+        """Wait for the dead-letter writes sent since the last call; True only if every one was stored.
+
+        An empty send queue is not enough: a write that failed (e.g. timed out) also leaves the queue, and
+        only the delivery callback reports the failure.
+        """
+        pending = self._producer.flush(timeout_seconds)
+        failed, self._failed = self._failed, 0
+        return pending == 0 and failed == 0
+
+    def _on_delivery(self, error: Any, message: Any) -> None:
+        if error is not None:
+            self._failed += 1
+            logger.error("Dead-letter write to %s failed: %s", self._topic, error)
 
 
 @dataclass
@@ -139,7 +154,7 @@ def run_consumer[T](
             if batch.items:
                 handle_batch(batch.items)
             # A poison message may only be skipped once its dead-letter copy is safely stored.
-            if batch.dead_lettered and dlq.flush() > 0:
+            if batch.dead_lettered and not dlq.confirm():
                 raise RuntimeError("Dead-letter writes were not confirmed; not committing this batch.")
             _commit(consumer)
             stats.batches += 1

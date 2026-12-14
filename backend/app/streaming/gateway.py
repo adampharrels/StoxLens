@@ -14,13 +14,14 @@ asyncio event loop with call_soon_threadsafe.
 import asyncio
 import logging
 import threading
+from collections import deque
 from collections.abc import Callable
 from typing import Any, Protocol
 
 from confluent_kafka import OFFSET_END, TopicPartition
 
 from app.streaming.config import KafkaSettings
-from app.streaming.events import BarEvent, decode_bar
+from app.streaming.events import DECODE_ERRORS, BarEvent, decode_bar
 
 logger = logging.getLogger(__name__)
 
@@ -46,11 +47,17 @@ def gateway_consumer_config(settings: KafkaSettings) -> dict[str, str | bool]:
 
 
 class BarHub:
-    def __init__(self, consumer_factory: Callable[[], HubConsumer], topic: str, *, queue_size: int = 200) -> None:
+    def __init__(
+        self, consumer_factory: Callable[[], HubConsumer], topic: str, *, queue_size: int = 200, recent_size: int = 60
+    ) -> None:
         self._consumer_factory = consumer_factory
         self._topic = topic
         self._queue_size = queue_size
         self._subscribers: dict[str, set[asyncio.Queue[BarEvent]]] = {}
+        # The last bars dispatched per ticker. The bar store saves bars a little after the gateway sees them,
+        # so a tab that opens in between gets these from here rather than missing them.
+        self._recent: dict[str, deque[BarEvent]] = {}
+        self._recent_size = recent_size
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -59,6 +66,10 @@ class BarHub:
         queue: asyncio.Queue[BarEvent] = asyncio.Queue(maxsize=self._queue_size)
         self._subscribers.setdefault(ticker.upper(), set()).add(queue)
         return queue
+
+    def recent(self, ticker: str) -> list[BarEvent]:
+        """Bars already dispatched for a ticker, oldest first. Runs on the event loop, like dispatch."""
+        return list(self._recent.get(ticker.upper(), ()))
 
     def unsubscribe(self, ticker: str, queue: asyncio.Queue[BarEvent]) -> None:
         queues = self._subscribers.get(ticker.upper())
@@ -70,6 +81,7 @@ class BarHub:
 
     def dispatch(self, bar: BarEvent) -> None:
         """Deliver a bar to every subscriber of its ticker. Runs on the event loop."""
+        self._recent.setdefault(bar.ticker, deque(maxlen=self._recent_size)).append(bar)
         for queue in self._subscribers.get(bar.ticker, set()):
             if queue.full():
                 # A slow tab drops its oldest bar instead of making the whole hub wait for it.
@@ -102,7 +114,7 @@ class BarHub:
                         continue
                     try:
                         bar = decode_bar(message.value())
-                    except (ValueError, TypeError, KeyError):
+                    except DECODE_ERRORS:
                         continue  # the bar store dead-letters these; the chart just skips them
                     if self._loop is not None:
                         self._loop.call_soon_threadsafe(self.dispatch, bar)

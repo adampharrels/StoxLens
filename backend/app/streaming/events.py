@@ -9,6 +9,7 @@ without breaking them; a breaking change bumps the version, and consumers reject
 """
 
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime
@@ -22,6 +23,11 @@ EncodedMessage = tuple[bytes, bytes, Headers]
 
 class UnsupportedSchemaError(ValueError):
     pass
+
+
+# Everything decoding can raise for a malformed message. Callers treat these as "this message can never be
+# read" (dead-letter or skip it) rather than as a crash. RecursionError covers absurdly nested JSON.
+DECODE_ERRORS: tuple[type[Exception], ...] = (ValueError, TypeError, KeyError, OverflowError, RecursionError)
 
 
 @dataclass(frozen=True)
@@ -131,8 +137,40 @@ def _decode[EventT: (BarEvent, AlertEvent)](cls: type[EventT], value: bytes | No
     payload = json.loads(value)
     if not isinstance(payload, dict):
         raise ValueError("Message value is not a JSON object.")
-    version = int(payload.get("schema_version", 0))
-    if version < 1 or version > SCHEMA_VERSION:
-        raise UnsupportedSchemaError(f"Schema version {version} is not supported (max {SCHEMA_VERSION}).")
+    version = payload.get("schema_version", 0)
+    if not _is_int(version) or version < 1 or version > SCHEMA_VERSION:
+        raise UnsupportedSchemaError(f"Schema version {version!r} is not supported (max {SCHEMA_VERSION}).")
     known = {field.name for field in fields(cls)}
-    return cls(**{name: item for name, item in payload.items() if name in known})
+    event = cls(**{name: item for name, item in payload.items() if name in known})
+    _validate(event)
+    return event
+
+
+def _validate(event: BarEvent | AlertEvent) -> None:
+    """Dataclasses do not check types, so check them here.
+
+    A bad value must fail decoding, where the consumer dead-letters it, rather than later in a store or the
+    detector, where it would crash the consumer before the commit and come back on every restart.
+    """
+    for item in fields(event):
+        value = getattr(event, item.name)
+        if item.type is float:
+            valid = _is_number(value)
+        elif item.type is int:
+            valid = _is_int(value)
+        elif item.type is str:
+            valid = isinstance(value, str)
+        else:
+            valid = True
+        if not valid:
+            raise ValueError(f"Field {item.name} has an invalid value: {value!r}")
+    parse_minute(event.timestamp)
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value: object) -> bool:
+    # JSON allows NaN and Infinity, which would poison averages and database rows.
+    return (isinstance(value, float) and math.isfinite(value)) or _is_int(value)

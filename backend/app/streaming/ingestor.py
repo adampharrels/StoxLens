@@ -61,14 +61,21 @@ def _is_us_symbol(ticker: str) -> bool:
     return len(ticker.rsplit(".", 1)[1]) == 1
 
 
-async def ingest_once(publisher: PublisherLike, tickers: Sequence[str], stream: StreamFactory) -> int:
-    """Consume one Alpaca connection until it ends; return the number of bars published."""
+async def ingest_once(
+    publisher: PublisherLike, tickers: Sequence[str], stream: StreamFactory, stats: IngestStats | None = None
+) -> int:
+    """Consume one Alpaca connection until it ends; return the number of bars published.
+
+    `stats` is updated as each bar is published, so the count survives a connection that drops with an error.
+    """
     published = 0
     async for event in stream(tickers):
         kind = event.get("type")
         if kind == "bar":
             publisher.publish(bar_event_from_alpaca(event))
             published += 1
+            if stats is not None:
+                stats.published += 1
         elif kind == "error":
             if event.get("code") in FATAL_ALPACA_CODES:
                 raise FatalStreamError(str(event.get("message")))
@@ -92,13 +99,12 @@ async def run_ingestor(
     backoff = 1.0
     while stop is None or not stop.is_set():
         stats.connections += 1
-        published = 0
+        published_before = stats.published
         try:
-            published = await ingest_once(publisher, tickers, stream)
+            await ingest_once(publisher, tickers, stream, stats)
         except (OSError, TimeoutError, WebSocketException) as exc:
             logger.warning("Alpaca connection lost: %s", exc)
-        stats.published += published
-        if published:
+        if stats.published > published_before:
             backoff = 1.0  # the connection worked, so the next drop starts the backoff again
         if stop is not None and stop.is_set():
             break

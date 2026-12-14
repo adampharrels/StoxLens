@@ -7,10 +7,12 @@ from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketDisconnect
 
 from app.services.alpaca_stream import AlpacaStreamConfigError, stream_alpaca_bars
-from app.streaming.events import BarEvent, bar_message
+from app.streaming.events import BarEvent, bar_message, parse_minute
 from app.streaming.gateway import BarHub, get_hub
 
 router = APIRouter()
+
+HISTORY_BARS = 60
 
 TICKER_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,15}$")
 DEFAULT_ALLOWED_ORIGINS = {
@@ -100,26 +102,50 @@ def _stored_history(ticker: str) -> list[BarEvent]:
         return recent_bars(db, ticker)
 
 
+def _merge_history(stored: list[BarEvent], recent: list[BarEvent]) -> list[BarEvent]:
+    """Stored bars plus bars the gateway has seen but the bar store may not have saved yet, one per minute."""
+    by_minute = {parse_minute(bar.timestamp): bar for bar in [*stored, *recent]}
+    return [by_minute[minute] for minute in sorted(by_minute)][-HISTORY_BARS:]
+
+
+def _history_status(ticker: str, count: int) -> str:
+    if count:
+        return f"Loaded {count} recent bars. Waiting for the next bar."
+    # Usually means the ingestor does not stream this ticker; say so instead of waiting silently.
+    return (
+        f"No bars for {ticker} yet. The live stream carries the tickers the ingestor streams (the watchlist); "
+        f"if {ticker} is new there, restart the ingestor."
+    )
+
+
 async def _stream_from_kafka(websocket: WebSocket, ticker: str, hub: BarHub) -> None:
-    """Send stored history from Postgres, then live bars from Kafka, until the browser disconnects."""
+    """Send recent history (Postgres plus the gateway's buffer), then live bars from Kafka, until the browser
+    disconnects."""
+    # No await between these two calls, so no bar can be dispatched in between: every bar is either in the
+    # snapshot or arrives through the queue.
     queue = hub.subscribe(ticker)
+    recent = hub.recent(ticker)
     # The browser never sends anything; this read finishes only when it disconnects.
     disconnected = asyncio.ensure_future(websocket.receive_text())
     try:
         await websocket.send_json({"type": "status", "ticker": ticker, "message": "Connected to the StoxLens live stream."})
-        history = await run_in_threadpool(_stored_history, ticker)
+        history = _merge_history(await run_in_threadpool(_stored_history, ticker), recent)
         for bar in history:
             await websocket.send_json(bar_message(bar))
-        await websocket.send_json(
-            {"type": "status", "ticker": ticker, "message": f"Loaded {len(history)} stored bars. Waiting for the next bar."}
-        )
+        await websocket.send_json({"type": "status", "ticker": ticker, "message": _history_status(ticker, len(history))})
+        last_sent = parse_minute(history[-1].timestamp) if history else None
         while True:
             next_bar = asyncio.ensure_future(queue.get())
             done, _ = await asyncio.wait({next_bar, disconnected}, return_when=asyncio.FIRST_COMPLETED)
             if disconnected in done:
                 next_bar.cancel()
                 return
-            await websocket.send_json(bar_message(next_bar.result()))
+            bar = next_bar.result()
+            minute = parse_minute(bar.timestamp)
+            if last_sent is not None and minute <= last_sent:
+                continue  # already sent as history (the bar store can be ahead of the gateway)
+            await websocket.send_json(bar_message(bar))
+            last_sent = minute
     except WebSocketDisconnect:
         return
     finally:

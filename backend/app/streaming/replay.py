@@ -49,14 +49,17 @@ def replay_offsets(
             for partition in partitions
         ]
 
+    # Read each partition's end before the lookup: a message arriving in between must not be skipped.
+    ends = {
+        partition: consumer.get_watermark_offsets(TopicPartition(topic, partition), timeout=timeout)[1]
+        for partition in partitions
+    }
     since_ms = int(since.timestamp() * 1000)
     found = consumer.offsets_for_times([TopicPartition(topic, partition, since_ms) for partition in partitions], timeout=timeout)
     offsets: list[TopicPartition] = []
     for item in found:
-        offset = item.offset
-        if offset < 0:
-            # No message at or after `since` in this partition: start at the end, i.e. only new messages.
-            offset = consumer.get_watermark_offsets(TopicPartition(topic, item.partition), timeout=timeout)[1]
+        # No message at or after `since` in this partition: start at its end as it was, i.e. only new messages.
+        offset = item.offset if item.offset >= 0 else ends[item.partition]
         offsets.append(TopicPartition(topic, item.partition, offset))
     return offsets
 

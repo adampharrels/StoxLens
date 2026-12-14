@@ -241,6 +241,32 @@ def test_reconnects_with_exponential_backoff_that_resets_after_a_working_connect
     assert (stats.connections, stats.published) == (5, 1)
 
 
+def test_bars_sent_before_a_connection_drops_count_and_reset_the_backoff() -> None:
+    sleeps: list[float] = []
+    stop = asyncio.Event()
+    # Connections 1-2 fail; 3 delivers two bars and then drops with an error, as long-lived ones usually do.
+    two_bars = [_alpaca_bar(), _alpaca_bar(minute="2026-12-11T15:31:00Z")]
+    outcomes: list[Any] = [OSError("refused"), OSError("refused"), two_bars, OSError("refused")]
+
+    async def stream(tickers: Sequence[str]) -> AsyncIterator[dict[str, Any]]:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        for event in outcome:
+            yield event
+        raise OSError("connection reset")
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        if not outcomes:
+            stop.set()
+
+    stats = asyncio.run(run_ingestor(_Publisher(), ["MSFT"], stream=stream, sleep=fake_sleep, stop=stop))
+
+    assert sleeps == [1, 2, 1, 2]
+    assert (stats.connections, stats.published) == (4, 2)
+
+
 # --- one Alpaca connection for many symbols -------------------------------------------------------
 
 
