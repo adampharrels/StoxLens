@@ -279,6 +279,7 @@ Alpaca ──(1 connection)──> ingestor ──> market.bars.1m (6 partitions
                                           ├─> intraday-alerts  ──> alerts.intraday ──> alert-store ──> Postgres ──> Today page
                                           └─> chart gateway    ──> any number of live chart tabs
               unreadable messages ──> market.bars.dlq
+API (watchlist edits) ──> watchlist.tickers (compacted) ──> ingestor (reconnects for new tickers), chart gateway
 ```
 
 | Topic | Key | Partitions | Retention | Written by |
@@ -286,13 +287,14 @@ Alpaca ──(1 connection)──> ingestor ──> market.bars.1m (6 partitions
 | `market.bars.1m` | ticker | 6 | 7 days | ingestor |
 | `alerts.intraday` | ticker | 6 | 30 days | intraday-alerts |
 | `market.bars.dlq` | original key | 1 | 30 days | any consumer |
+| `watchlist.tickers` | `watchlist` (one key) | 1 | compacted: the newest snapshot is kept | API, after each watchlist change and at startup |
 
 | Consumer | Group | What it does |
 | --- | --- | --- |
 | `app.streaming.bar_store` | `bar-store` | Upserts bars into `minute_bars` on (ticker, minute) |
-| `app.streaming.alerts` | `intraday-alerts` | Keeps the last 30 bars per ticker in memory (rebuilt from Kafka on restart); flags volume spikes and abnormal one-minute moves |
+| `app.streaming.alerts` | `intraday-alerts` | Keeps the last 30 bars per ticker in memory, split by partition: when Kafka assigns it a partition it rebuilds that partition's state from Kafka, and drops it when the partition moves away. Flags volume spikes and abnormal one-minute moves |
 | `app.streaming.alert_store` | `alert-store` | Inserts alerts into `intraday_alerts`, ignoring repeats by alert id |
-| chart gateway (in the web server) | none | Reads every partition from the newest message and pushes bars to chart tabs |
+| chart gateway (in the web server) | none | Reads every bar partition from the newest message and pushes bars to chart tabs; reads the watchlist to explain a ticker with no bars |
 
 Delivery guarantees:
 
@@ -305,6 +307,10 @@ Delivery guarantees:
 - The alert processor writes only to Kafka; `alert-store` turns the topic into a table. Writing to Kafka
   and Postgres from one process would risk the two disagreeing after a crash.
 
+Scaling out: run more copies of a consumer and Kafka splits the 6 partitions between them (up to 6 copies
+per group). The alert processor's state follows its partitions, so a copy that takes over a partition
+rebuilds that partition's recent bars first instead of judging new bars against stale or empty memory.
+
 Run it with Docker Compose:
 
 ```bash
@@ -313,9 +319,10 @@ KAFKA_BOOTSTRAP_SERVERS=kafka:9092 docker compose --profile streaming up --build
 
 This adds Kafka (KRaft mode, no ZooKeeper), Kafka UI at http://localhost:8080 (topics, messages,
 consumer-group lag), the ingestor and the three consumers. The ingestor streams the US tickers on the
-watchlist. It reads the watchlist when it starts, so run `docker compose --profile streaming restart ingestor`
-after adding or removing tickers. Outside US market hours, set `ALPACA_DATA_FEED=test` and
-`STREAM_TICKERS=FAKEPACA` to use Alpaca's always-on test stream.
+watchlist and follows changes: the API publishes the watchlist to `watchlist.tickers` after each edit, and
+the ingestor reconnects to Alpaca with the new tickers within seconds. `STREAM_TICKERS` pins a fixed list
+instead; outside US market hours, set `ALPACA_DATA_FEED=test` and `STREAM_TICKERS=FAKEPACA` to use Alpaca's
+always-on test stream.
 
 To run the workers on your machine against the Compose broker, use `KAFKA_BOOTSTRAP_SERVERS=localhost:9094`
 and start each with `python -m app.streaming.ingestor`, `python -m app.streaming.bar_store`,
