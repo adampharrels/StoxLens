@@ -9,6 +9,7 @@ from starlette.websockets import WebSocketDisconnect
 from app.services.alpaca_stream import AlpacaStreamConfigError, stream_alpaca_bars
 from app.streaming.events import BarEvent, bar_message, parse_minute
 from app.streaming.gateway import BarHub, get_hub
+from app.streaming.watchlist import is_us_symbol
 
 router = APIRouter()
 
@@ -108,14 +109,17 @@ def _merge_history(stored: list[BarEvent], recent: list[BarEvent]) -> list[BarEv
     return [by_minute[minute] for minute in sorted(by_minute)][-HISTORY_BARS:]
 
 
-def _history_status(ticker: str, count: int) -> str:
+def _history_status(ticker: str, count: int, watchlist: frozenset[str] | None) -> str:
     if count:
         return f"Loaded {count} recent bars. Waiting for the next bar."
-    # Usually means the ingestor does not stream this ticker; say so instead of waiting silently.
-    return (
-        f"No bars for {ticker} yet. The live stream carries the tickers the ingestor streams (the watchlist); "
-        f"if {ticker} is new there, restart the ingestor."
-    )
+    # Say why there is nothing to show instead of waiting silently.
+    if not is_us_symbol(ticker):
+        return f"No live bars for {ticker}: the live stream comes from Alpaca, which only carries US-listed tickers."
+    if watchlist is not None and ticker not in watchlist:
+        return f"{ticker} is not on the watchlist, so the live stream does not carry it. Add it to stream its bars."
+    if watchlist is None:
+        return f"No bars for {ticker} yet. The live stream carries the US tickers on the watchlist."
+    return f"No bars for {ticker} yet. New bars arrive each minute while the US market is open."
 
 
 async def _stream_from_kafka(websocket: WebSocket, ticker: str, hub: BarHub) -> None:
@@ -132,7 +136,8 @@ async def _stream_from_kafka(websocket: WebSocket, ticker: str, hub: BarHub) -> 
         history = _merge_history(await run_in_threadpool(_stored_history, ticker), recent)
         for bar in history:
             await websocket.send_json(bar_message(bar))
-        await websocket.send_json({"type": "status", "ticker": ticker, "message": _history_status(ticker, len(history))})
+        status = _history_status(ticker, len(history), hub.watchlist())
+        await websocket.send_json({"type": "status", "ticker": ticker, "message": status})
         last_sent = parse_minute(history[-1].timestamp) if history else None
         while True:
             next_bar = asyncio.ensure_future(queue.get())

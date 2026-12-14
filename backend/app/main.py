@@ -1,4 +1,5 @@
 import os
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -18,14 +19,25 @@ from app.streaming.config import kafka_settings
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     init_db()
     hub = None
+    publisher = None
     settings = kafka_settings()
     if settings is not None:
-        # With Kafka configured, live chart tabs read from Kafka instead of each opening an Alpaca connection.
-        from confluent_kafka import Consumer
+        # With Kafka configured, live chart tabs read from Kafka instead of each opening an Alpaca connection,
+        # and watchlist changes are published so the ingestor streams the new tickers.
+        from confluent_kafka import Consumer, Producer
 
+        from app.streaming import watchlist as watchlist_topic
         from app.streaming.gateway import BarHub, gateway_consumer_config, set_hub
+        from app.streaming.producer import producer_config
 
-        hub = BarHub(lambda: Consumer(gateway_consumer_config(settings)), settings.bars_topic)
+        publisher = watchlist_topic.WatchlistPublisher(Producer(producer_config(settings, role="api")), settings.watchlist_topic)
+        watchlist_topic.set_publisher(publisher)
+        threading.Thread(
+            target=watchlist_topic.publish_at_startup, args=(settings, publisher), name="watchlist-startup", daemon=True
+        ).start()
+        hub = BarHub(
+            lambda: Consumer(gateway_consumer_config(settings)), settings.bars_topic, watchlist_topic=settings.watchlist_topic
+        )
         await hub.start()
         set_hub(hub)
     try:
@@ -36,6 +48,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
             set_hub(None)
             await hub.stop()
+        if publisher is not None:
+            from app.streaming import watchlist as watchlist_topic
+
+            watchlist_topic.set_publisher(None)
+            publisher.flush(5)
 
 
 app = FastAPI(title="StoxLens", version="0.1.0", lifespan=lifespan)

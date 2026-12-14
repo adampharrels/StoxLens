@@ -11,7 +11,7 @@ from confluent_kafka import KafkaError, KafkaException
 from app.env import load_env
 from app.services import alpaca_stream
 from app.streaming import config, ingestor, replay, worker
-from app.streaming.config import ALERTS_TOPIC, BARS_TOPIC, DEAD_LETTER_TOPIC, KafkaSettings, kafka_settings
+from app.streaming.config import ALERTS_TOPIC, BARS_TOPIC, DEAD_LETTER_TOPIC, WATCHLIST_TOPIC, KafkaSettings, kafka_settings
 from app.streaming.events import UnsupportedSchemaError, bar_event_from_alpaca, decode_bar, encode_bar
 from app.streaming.ingestor import FatalStreamError, ingest_once, run_ingestor, stream_tickers
 from app.streaming.producer import BarPublisher, producer_config
@@ -98,15 +98,16 @@ class _Admin:
 
 def test_ensure_topics_creates_missing_topics_and_skips_existing_ones() -> None:
     admin = _Admin({})
-    assert ensure_topics(admin, topic_specs(SETTINGS)) == [BARS_TOPIC, ALERTS_TOPIC, DEAD_LETTER_TOPIC]
-    bars, alerts, dead_letters = admin.requested
+    assert ensure_topics(admin, topic_specs(SETTINGS)) == [BARS_TOPIC, ALERTS_TOPIC, DEAD_LETTER_TOPIC, WATCHLIST_TOPIC]
+    bars, alerts, dead_letters, watchlist = admin.requested
     assert (bars.num_partitions, bars.replication_factor) == (6, 1)
     assert bars.config["retention.ms"] == str(SEVEN_DAYS_MS)
     assert alerts.num_partitions == 6  # same keys and partition count as bars
     assert dead_letters.num_partitions == 1
+    assert (watchlist.num_partitions, watchlist.config) == (1, {"cleanup.policy": "compact"})
 
     already_there = _Admin({BARS_TOPIC: KafkaError(KafkaError.TOPIC_ALREADY_EXISTS)})
-    assert ensure_topics(already_there, topic_specs(SETTINGS)) == [ALERTS_TOPIC, DEAD_LETTER_TOPIC]
+    assert ensure_topics(already_there, topic_specs(SETTINGS)) == [ALERTS_TOPIC, DEAD_LETTER_TOPIC, WATCHLIST_TOPIC]
 
 
 def test_ensure_topics_surfaces_real_errors() -> None:
@@ -265,6 +266,57 @@ def test_bars_sent_before_a_connection_drops_count_and_reset_the_backoff() -> No
 
     assert sleeps == [1, 2, 1, 2]
     assert (stats.connections, stats.published) == (4, 2)
+
+
+def test_a_watchlist_change_reconnects_at_once_with_the_new_tickers() -> None:
+    connections: list[list[str]] = []
+    sleeps: list[float] = []
+
+    async def scenario() -> Any:
+        stop = asyncio.Event()
+        updates: asyncio.Queue[list[str]] = asyncio.Queue()
+
+        async def stream(tickers: Sequence[str]) -> AsyncIterator[dict[str, Any]]:
+            connections.append(list(tickers))
+            yield _alpaca_bar(tickers[-1])
+            if len(connections) == 2:
+                stop.set()
+                return
+            updates.put_nowait(["msft", "BHP.AX"])  # a note was edited: the US tickers are the same
+            updates.put_nowait(["MSFT", "AAPL"])  # AAPL was added
+            await asyncio.Event().wait()  # an open connection waits for bars until it is closed
+
+        async def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        return await run_ingestor(_Publisher(), ["MSFT"], stream=stream, sleep=fake_sleep, stop=stop, updates=updates)
+
+    stats = asyncio.run(scenario())
+
+    assert connections == [["MSFT"], ["MSFT", "AAPL"]]  # one reconnect, for the change that mattered
+    assert sleeps == []  # a watchlist change is not a failure, so no backoff
+    assert (stats.connections, stats.published) == (2, 2)
+
+
+def test_with_no_us_tickers_the_ingestor_waits_for_some() -> None:
+    connections: list[list[str]] = []
+
+    async def scenario() -> None:
+        stop = asyncio.Event()
+        updates: asyncio.Queue[list[str]] = asyncio.Queue()
+
+        async def stream(tickers: Sequence[str]) -> AsyncIterator[dict[str, Any]]:
+            connections.append(list(tickers))
+            stop.set()
+            yield _alpaca_bar(tickers[0])
+
+        asyncio.get_running_loop().call_later(0.05, updates.put_nowait, ["NVDA"])
+        await run_ingestor(_Publisher(), ["BHP.AX"], stream=stream, stop=stop, updates=updates)
+
+    asyncio.run(scenario())
+    assert connections == [["NVDA"]]
+    # Without a watchlist to follow (STREAM_TICKERS), there is nothing to wait for.
+    assert asyncio.run(run_ingestor(_Publisher(), [], stream=_stream_of())).connections == 0
 
 
 # --- one Alpaca connection for many symbols -------------------------------------------------------

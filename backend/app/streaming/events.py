@@ -137,13 +137,17 @@ def _decode[EventT: (BarEvent, AlertEvent)](cls: type[EventT], value: bytes | No
     payload = json.loads(value)
     if not isinstance(payload, dict):
         raise ValueError("Message value is not a JSON object.")
-    version = payload.get("schema_version", 0)
-    if not _is_int(version) or version < 1 or version > SCHEMA_VERSION:
-        raise UnsupportedSchemaError(f"Schema version {version!r} is not supported (max {SCHEMA_VERSION}).")
+    check_schema_version(payload)
     known = {field.name for field in fields(cls)}
     event = cls(**{name: item for name, item in payload.items() if name in known})
     _validate(event)
     return event
+
+
+def check_schema_version(payload: Mapping[str, Any]) -> None:
+    version = payload.get("schema_version", 0)
+    if not _is_int(version) or version < 1 or version > SCHEMA_VERSION:
+        raise UnsupportedSchemaError(f"Schema version {version!r} is not supported (max {SCHEMA_VERSION}).")
 
 
 def _validate(event: BarEvent | AlertEvent) -> None:

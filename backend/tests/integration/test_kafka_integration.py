@@ -13,8 +13,8 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from confluent_kafka import Consumer, Producer, TopicPartition
-from confluent_kafka.admin import AdminClient
+from confluent_kafka import Consumer, KafkaException, Producer, TopicPartition
+from confluent_kafka.admin import AdminClient, ConfigResource
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -26,10 +26,12 @@ from app.streaming.config import KafkaSettings
 from app.streaming.consumer import DeadLetterQueue, PartitionedProcessor, Record, consumer_config, run_consumer
 from app.streaming.events import BarEvent, decode_alert, decode_bar
 from app.streaming.gateway import BarHub, gateway_consumer_config
+from app.streaming.ingestor import run_ingestor
 from app.streaming.producer import AlertPublisher, BarPublisher, producer_config
 from app.streaming.replay import replay_offsets
 from app.streaming.stores import insert_alerts, upsert_bars
 from app.streaming.topics import ensure_topics, topic_specs
+from app.streaming.watchlist import WatchlistPublisher, follow, read_latest, watchlist_consumer_config
 
 BOOTSTRAP = os.getenv("KAFKA_TEST_BOOTSTRAP_SERVERS", "")
 pytestmark = pytest.mark.skipif(not BOOTSTRAP, reason="Set KAFKA_TEST_BOOTSTRAP_SERVERS to run Kafka integration tests")
@@ -50,12 +52,14 @@ def settings() -> Iterator[KafkaSettings]:
         bars_topic=f"it.bars.{suffix}",
         alerts_topic=f"it.alerts.{suffix}",
         dead_letter_topic=f"it.dlq.{suffix}",
+        watchlist_topic=f"it.watchlist.{suffix}",
         bars_partitions=3,
     )
     admin = AdminClient({"bootstrap.servers": BOOTSTRAP})
     ensure_topics(admin, topic_specs(settings))
     yield settings
-    for future in admin.delete_topics([settings.bars_topic, settings.alerts_topic, settings.dead_letter_topic]).values():
+    names = [settings.bars_topic, settings.alerts_topic, settings.dead_letter_topic, settings.watchlist_topic]
+    for future in admin.delete_topics(names).values():
         future.result()
 
 
@@ -333,3 +337,68 @@ def test_live_chart_gateway_streams_new_bars_to_subscribers(settings: KafkaSetti
 
     assert asyncio.run(scenario()).ticker == "MSFT"
 
+
+def test_watchlist_changes_reach_the_ingestor_and_the_live_chart(settings: KafkaSettings) -> None:
+    topic = settings.watchlist_topic
+    admin = AdminClient({"bootstrap.servers": BOOTSTRAP})
+    for _ in range(20):  # a topic created a moment ago can briefly be unknown to the broker
+        try:
+            config = next(iter(admin.describe_configs([ConfigResource("topic", topic)]).values())).result()
+            break
+        except KafkaException:
+            time.sleep(0.5)
+    assert config["cleanup.policy"].value == "compact"  # Kafka keeps the newest message per key
+
+    api = WatchlistPublisher(Producer(producer_config(settings, role="it-api")), topic)
+
+    def save(*tickers: str) -> None:  # what the API does after each watchlist change
+        api.publish_current(lambda: list(tickers))
+        assert api.flush(15) == 0
+
+    save("MSFT")
+    save("MSFT", "AAPL")
+    reader = Consumer(watchlist_consumer_config(settings, "it-ingestor"))
+    assert read_latest(reader, topic) == ["MSFT", "AAPL"]  # a starting ingestor gets the newest list
+
+    connections: list[list[str]] = []
+
+    async def scenario() -> frozenset[str] | None:
+        updates: asyncio.Queue[list[str]] = asyncio.Queue()
+        stop_following = asyncio.Event()
+        follower = asyncio.create_task(follow(reader, updates, stop_following))
+        hub = BarHub(lambda: Consumer(gateway_consumer_config(settings)), settings.bars_topic, watchlist_topic=topic)
+        await hub.start()
+
+        async def alpaca(tickers: list[str]):  # stands in for the Alpaca connection
+            connections.append(list(tickers))
+            yield {"type": "status", "message": "Subscribed"}
+            await asyncio.Event().wait()
+
+        ingestor = asyncio.create_task(run_ingestor(BarPublisher(Producer(producer_config(settings)), settings.bars_topic),
+                                                    ["MSFT", "AAPL"], stream=alpaca, updates=updates))
+        try:
+            await _until(lambda: len(connections) == 1)
+            await asyncio.to_thread(save, "MSFT", "AAPL", "NVDA")
+            await _until(lambda: len(connections) == 2)  # the ingestor reconnected for the new list
+            await _until(lambda: hub.watchlist() == frozenset({"MSFT", "AAPL", "NVDA"}))
+            return hub.watchlist()
+        finally:
+            ingestor.cancel()
+            await asyncio.gather(ingestor, return_exceptions=True)
+            stop_following.set()
+            await follower
+            await hub.stop()
+
+    try:
+        assert asyncio.run(scenario()) == frozenset({"MSFT", "AAPL", "NVDA"})
+    finally:
+        reader.close()
+    assert connections == [["MSFT", "AAPL"], ["MSFT", "AAPL", "NVDA"]]
+
+
+async def _until(condition: Callable[[], bool], timeout: float = 30) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("Timed out")
+        await asyncio.sleep(0.1)

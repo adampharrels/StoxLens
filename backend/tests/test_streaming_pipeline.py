@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from confluent_kafka import OFFSET_END, KafkaError, KafkaException, TopicPartition
+from confluent_kafka import OFFSET_BEGINNING, OFFSET_END, KafkaError, KafkaException, TopicPartition
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -25,6 +25,7 @@ from app.streaming.gateway import BarHub
 from app.streaming.producer import AlertPublisher
 from app.streaming.replay import replay_offsets
 from app.streaming.stores import insert_alerts, recent_alerts, recent_bars, upsert_bars
+from app.streaming.watchlist import encode_watchlist
 
 START = datetime(2026, 12, 11, 15, 0, tzinfo=UTC)
 
@@ -36,9 +37,17 @@ def _bar(minute: int, *, ticker: str = "MSFT", close: float = 100.0, volume: int
 
 class _Message:
     def __init__(
-        self, value: bytes | None, *, offset: int = 0, key: bytes | None = b"MSFT", error: Any = None, partition: int = 3
+        self,
+        value: bytes | None,
+        *,
+        offset: int = 0,
+        key: bytes | None = b"MSFT",
+        error: Any = None,
+        partition: int = 3,
+        topic: str = "market.bars.1m",
     ) -> None:
         self._value, self._offset, self._key, self._error, self._partition = value, offset, key, error, partition
+        self._topic = topic
 
     def error(self) -> Any:
         return self._error
@@ -53,7 +62,7 @@ class _Message:
         return [("event-id", b"original")]
 
     def topic(self) -> str:
-        return "market.bars.1m"
+        return self._topic
 
     def partition(self) -> int:
         return self._partition
@@ -652,11 +661,34 @@ def test_hub_reads_every_partition_from_the_newest_message() -> None:
     assert consumer.closed
 
 
+def test_hub_also_reads_the_whole_watchlist_topic() -> None:
+    watchlist = _Message(encode_watchlist(["aapl", "MSFT"])[1], topic="watchlist.tickers")
+    consumer = _HubConsumer([watchlist, _encoded(_bar(7))])
+
+    async def scenario() -> frozenset[str] | None:
+        hub = BarHub(lambda: consumer, "market.bars.1m", watchlist_topic="watchlist.tickers")
+        assert hub.watchlist() is None  # not known until read
+        queue = hub.subscribe("MSFT")
+        await hub.start()
+        await asyncio.wait_for(queue.get(), timeout=5)  # the watchlist came first, so it is applied by now
+        await hub.stop()
+        return hub.watchlist()
+
+    assert asyncio.run(scenario()) == frozenset({"AAPL", "MSFT"})
+    assert (consumer.assigned[-1].topic, consumer.assigned[-1].offset) == ("watchlist.tickers", OFFSET_BEGINNING)
+
+
 class _FakeHub:
-    def __init__(self, recent: list[int] | None = None, queued: list[int] | None = None) -> None:
+    def __init__(
+        self, recent: list[int] | None = None, queued: list[int] | None = None, watchlist: frozenset[str] | None = None
+    ) -> None:
         self.unsubscribed: list[str] = []
         self._recent = recent or []
         self._queued = [5] if queued is None else queued
+        self._watchlist = watchlist
+
+    def watchlist(self) -> frozenset[str] | None:
+        return self._watchlist
 
     def subscribe(self, ticker: str) -> asyncio.Queue[BarEvent]:
         queue: asyncio.Queue[BarEvent] = asyncio.Queue()
@@ -710,14 +742,25 @@ def test_chart_history_includes_bars_the_store_has_not_saved_yet_and_sends_each_
     assert messages[4]["message"] == "Loaded 3 recent bars. Waiting for the next bar."
 
 
-def test_chart_says_why_a_ticker_has_no_bars(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gateway, "_hub", _FakeHub(queued=[]))
+@pytest.mark.parametrize(
+    ("ticker", "watchlist", "message"),
+    [
+        ("AAPL", frozenset({"MSFT"}), "AAPL is not on the watchlist, so the live stream does not carry it."),
+        ("AAPL", frozenset({"AAPL"}), "No bars for AAPL yet. New bars arrive each minute while the US market is open."),
+        ("AAPL", None, "No bars for AAPL yet. The live stream carries the US tickers on the watchlist."),
+        ("BHP.AX", frozenset({"BHP.AX"}), "No live bars for BHP.AX: the live stream comes from Alpaca"),
+    ],
+)
+def test_chart_says_why_a_ticker_has_no_bars(
+    monkeypatch: pytest.MonkeyPatch, ticker: str, watchlist: frozenset[str] | None, message: str
+) -> None:
+    monkeypatch.setattr(gateway, "_hub", _FakeHub(queued=[], watchlist=watchlist))
     monkeypatch.setattr(candles_route, "_stored_history", lambda ticker: [])
 
-    with TestClient(app).websocket_connect("/ws/candles?ticker=aapl") as socket:
+    with TestClient(app).websocket_connect(f"/ws/candles?ticker={ticker}") as socket:
         messages = [socket.receive_json() for _ in range(2)]
 
-    assert messages[1]["message"].startswith("No bars for AAPL yet. The live stream carries the tickers the ingestor streams")
+    assert messages[1]["message"].startswith(message)
 
 
 # --- intraday alerts API --------------------------------------------------------------------------

@@ -36,6 +36,9 @@ def topic_specs(settings: KafkaSettings) -> list[TopicSpec]:
         TopicSpec(settings.alerts_topic, settings.bars_partitions, {"cleanup.policy": "delete", "retention.ms": str(THIRTY_DAYS_MS)}),
         # Dead letters are rare and read by people, not services: one partition, kept for a month.
         TopicSpec(settings.dead_letter_topic, 1, {"cleanup.policy": "delete", "retention.ms": str(THIRTY_DAYS_MS)}),
+        # Compacted, not deleted by age: Kafka keeps the latest message for each key forever, so the current
+        # watchlist is always there for a reader that starts from the beginning.
+        TopicSpec(settings.watchlist_topic, 1, {"cleanup.policy": "compact"}),
     ]
 
 
