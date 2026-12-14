@@ -10,6 +10,9 @@ Two kinds of failure are handled differently:
   block the partition forever, so it goes to the dead-letter topic and the consumer moves on.
 - A failure that may pass (database down) raises out of the loop without committing. The process exits,
   restarts, and retries the same batch.
+
+Handlers come in two kinds. Most are stateless: they get a list of decoded messages. A stateful handler keeps
+memory per partition (see PartitionedProcessor) and is told when the group moves partitions to or from it.
 """
 
 import logging
@@ -17,9 +20,9 @@ import signal
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
-from confluent_kafka import KafkaError, KafkaException
+from confluent_kafka import KafkaError, KafkaException, TopicPartition
 
 from app.streaming.config import KafkaSettings
 from app.streaming.events import DECODE_ERRORS
@@ -98,14 +101,43 @@ class DeadLetterQueue:
             logger.error("Dead-letter write to %s failed: %s", self._topic, error)
 
 
+@dataclass(frozen=True)
+class Record[T]:
+    """A decoded message and the partition it was read from."""
+
+    partition: int
+    value: T
+
+
+@runtime_checkable
+class PartitionedProcessor[T](Protocol):
+    """A handler that keeps state per partition, so its state has to follow the partitions it owns.
+
+    When a consumer joins or leaves the group, Kafka moves partitions between the members (a rebalance). A
+    stateless handler does not notice. A stateful one must build state for each partition it gains, from
+    the messages before the group's committed offset, and drop the state of each partition it loses: if the
+    partition comes back later, that memory stopped updating while another member owned it.
+
+    Partition numbers are those of the one topic the processor reads. on_assign runs before the first
+    message of a new partition is handed over; on_revoke runs after the last batch from a lost partition was
+    handled (and committed, unless the commit failed, in which case the next owner gets the batch again).
+    """
+
+    def process(self, records: list[Record[T]]) -> None: ...
+
+    def on_assign(self, partitions: list[int]) -> None: ...
+
+    def on_revoke(self, partitions: list[int]) -> None: ...
+
+
 @dataclass
 class BatchResult[T]:
-    items: list[T]
+    records: list[Record[T]]
     dead_lettered: int
 
 
 def decode_batch[T](messages: Sequence[Any], decode: Callable[[bytes | None], T], dlq: DeadLetterQueue) -> BatchResult[T]:
-    items: list[T] = []
+    records: list[Record[T]] = []
     dead_lettered = 0
     for message in messages:
         error = message.error()
@@ -115,14 +147,14 @@ def decode_batch[T](messages: Sequence[Any], decode: Callable[[bytes | None], T]
             logger.warning("Consumer error: %s", error)
             continue
         try:
-            items.append(decode(message.value()))
+            records.append(Record(message.partition(), decode(message.value())))
         except POISON_ERRORS as exc:
             logger.warning(
                 "Dead-lettering %s/%s/%s: %s", message.topic(), message.partition(), message.offset(), exc
             )
             dlq.send(message, f"{type(exc).__name__}: {exc}")
             dead_lettered += 1
-    return BatchResult(items, dead_lettered)
+    return BatchResult(records, dead_lettered)
 
 
 @dataclass
@@ -136,7 +168,7 @@ def run_consumer[T](
     consumer: ConsumerLike,
     topics: list[str],
     decode: Callable[[bytes | None], T],
-    handle_batch: Callable[[list[T]], None],
+    handler: Callable[[list[T]], None] | PartitionedProcessor[T],
     dlq: DeadLetterQueue,
     *,
     stop: threading.Event,
@@ -144,25 +176,48 @@ def run_consumer[T](
     poll_timeout_seconds: float = 1.0,
 ) -> ConsumerStats:
     stats = ConsumerStats()
-    consumer.subscribe(topics)
+    process = _subscribe(consumer, topics, handler)
     try:
         while not stop.is_set():
             messages = consumer.consume(num_messages=batch_size, timeout=poll_timeout_seconds)
             if not messages:
                 continue
             batch = decode_batch(messages, decode, dlq)
-            if batch.items:
-                handle_batch(batch.items)
+            if batch.records:
+                process(batch.records)
             # A poison message may only be skipped once its dead-letter copy is safely stored.
             if batch.dead_lettered and not dlq.confirm():
                 raise RuntimeError("Dead-letter writes were not confirmed; not committing this batch.")
             _commit(consumer)
             stats.batches += 1
-            stats.processed += len(batch.items)
+            stats.processed += len(batch.records)
             stats.dead_lettered += batch.dead_lettered
     finally:
         consumer.close()
     return stats
+
+
+def _subscribe[T](
+    consumer: ConsumerLike, topics: list[str], handler: Callable[[list[T]], None] | PartitionedProcessor[T]
+) -> Callable[[list[Record[T]]], None]:
+    """Subscribe, wiring a stateful handler to the rebalance callbacks; return what processes a batch."""
+    if isinstance(handler, PartitionedProcessor):
+        processor = handler
+
+        def assigned(_consumer: Any, partitions: list[TopicPartition]) -> None:
+            # Returning without calling assign() lets the client finish the assignment itself.
+            processor.on_assign([item.partition for item in partitions])
+
+        def revoked(_consumer: Any, partitions: list[TopicPartition]) -> None:
+            processor.on_revoke([item.partition for item in partitions])
+
+        # "Lost" partitions (this member was presumed dead and they were reassigned) are dropped like revoked ones.
+        consumer.subscribe(topics, on_assign=assigned, on_revoke=revoked, on_lost=revoked)
+        return processor.process
+
+    stateless = handler
+    consumer.subscribe(topics)
+    return lambda records: stateless([record.value for record in records])
 
 
 def _commit(consumer: ConsumerLike) -> None:

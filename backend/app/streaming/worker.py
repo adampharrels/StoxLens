@@ -6,6 +6,7 @@ from collections.abc import Callable
 
 from app.env import load_env
 from app.streaming.config import KafkaSettings, kafka_settings
+from app.streaming.consumer import PartitionedProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +31,7 @@ def run_consumer_process[T](
     group_id: str,
     topic: Callable[[KafkaSettings], str],
     decode: Callable[[bytes | None], T],
-    build_handler: Callable[[KafkaSettings], Callable[[list[T]], None]],
+    build_handler: Callable[[KafkaSettings], Callable[[list[T]], None] | PartitionedProcessor[T]],
     needs_database: bool = True,
 ) -> int:
     from confluent_kafka import Consumer, Producer

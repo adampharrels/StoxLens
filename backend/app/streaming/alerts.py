@@ -8,9 +8,12 @@ For each ticker it keeps the last `window` bars in memory and flags:
   returns. Only bars one minute apart count: the first bar after a gap (overnight, or a minute with no
   trades) is not a one-minute move.
 
-State lives in memory, keyed by ticker. On startup, `warm_up` re-reads the bars just before the group's
-committed offsets to rebuild it, so a restart neither forgets each ticker's history nor loses the alerts
-of a batch that failed before its commit.
+State lives in memory, split the way Kafka splits the work: one detector per partition, each keyed by
+ticker. When the group gives this process a partition (at startup, or when another member leaves),
+`warm_up` re-reads the bars just before the group's committed offset to rebuild that partition's state.
+When a partition is taken away, its state is dropped, because it stops updating once another member owns
+the partition. So a restart or a move neither forgets each ticker's history nor loses the alerts of a
+batch that failed before its commit, and several processes can share the work.
 
 Alerts are published to their own topic. Offsets are committed only after the alerts are confirmed, so a
 crash re-processes the batch and may re-send alerts; alert ids are deterministic, so the alert store keeps
@@ -19,7 +22,7 @@ one copy.
 
 import logging
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from itertools import pairwise
@@ -29,6 +32,7 @@ from typing import Any, Protocol
 from confluent_kafka import TopicPartition
 
 from app.streaming.config import ALERT_PROCESSOR_GROUP, KafkaSettings
+from app.streaming.consumer import Record
 from app.streaming.events import DECODE_ERRORS, AlertEvent, BarEvent, decode_bar, parse_minute
 from app.streaming.producer import AlertPublisher
 from app.streaming.worker import run_consumer_process
@@ -119,22 +123,61 @@ def _alert(bar: BarEvent, code: str, label: str, detail: str) -> AlertEvent:
 
 def process_bars(detector: IntradayAlertDetector, publisher: AlertPublisher, bars: Iterable[BarEvent]) -> int:
     """Publish alerts for a batch and wait for Kafka to confirm them; return how many were sent."""
-    sent = 0
+    return publish_confirmed(publisher, [alert for bar in bars for alert in detector.observe(bar)])
+
+
+def publish_confirmed(publisher: AlertPublisher, alerts: list[AlertEvent]) -> int:
+    """Publish alerts and wait for Kafka to confirm every one; return how many were sent."""
     failed_before = publisher.failed
-    for bar in bars:
-        for alert in detector.observe(bar):
-            publisher.publish(alert)
-            sent += 1
+    for alert in alerts:
+        publisher.publish(alert)
     # Still queued, or rejected by Kafka (a failed message leaves the queue too, so check both). Raising
     # skips the offset commit, so the batch is processed again rather than losing alerts.
     if publisher.flush(30) > 0 or publisher.failed > failed_before:
         raise RuntimeError("Alerts were not confirmed by Kafka; the batch will be reprocessed.")
-    return sent
+    return len(alerts)
+
+
+class AlertProcessor:
+    """The consumer loop's handler: one detector per owned partition, following partitions as they move.
+
+    `rebuild` fills fresh detectors (keyed by partition) from Kafka and returns how many bars it replayed.
+    """
+
+    def __init__(
+        self, publisher: AlertPublisher, rebuild: Callable[[Mapping[int, IntradayAlertDetector]], int]
+    ) -> None:
+        self._publisher = publisher
+        self._rebuild = rebuild
+        self._detectors: dict[int, IntradayAlertDetector] = {}
+
+    @property
+    def partitions(self) -> list[int]:
+        return sorted(self._detectors)
+
+    def on_assign(self, partitions: list[int]) -> None:
+        if not partitions:
+            return
+        fresh = {partition: IntradayAlertDetector() for partition in partitions}
+        replayed = self._rebuild(fresh)
+        self._detectors.update(fresh)
+        logger.info("Assigned partitions %s: rebuilt their state from %d earlier bars", sorted(partitions), replayed)
+
+    def on_revoke(self, partitions: list[int]) -> None:
+        dropped = [partition for partition in partitions if self._detectors.pop(partition, None) is not None]
+        if dropped:
+            logger.info("Revoked partitions %s: dropped their state", sorted(dropped))
+
+    def process(self, records: list[Record[BarEvent]]) -> None:
+        alerts: list[AlertEvent] = []
+        for record in records:
+            # on_assign always runs first, so the detector exists; setdefault only guards against surprises.
+            detector = self._detectors.setdefault(record.partition, IntradayAlertDetector())
+            alerts += detector.observe(record.value)
+        publish_confirmed(self._publisher, alerts)
 
 
 class WarmUpConsumer(Protocol):
-    def list_topics(self, *args: Any, **kwargs: Any) -> Any: ...
-
     def committed(self, *args: Any, **kwargs: Any) -> list[TopicPartition]: ...
 
     def get_watermark_offsets(self, *args: Any, **kwargs: Any) -> tuple[int, int]: ...
@@ -145,7 +188,7 @@ class WarmUpConsumer(Protocol):
 
 
 def warm_up(
-    detector: IntradayAlertDetector,
+    detectors: Mapping[int, IntradayAlertDetector],
     consumer: WarmUpConsumer,
     topic: str,
     *,
@@ -153,18 +196,18 @@ def warm_up(
     timeout: float = 10,
     max_idle_polls: int = 5,
 ) -> int:
-    """Rebuild the detector's state from the bars just before the group's committed offsets.
+    """Rebuild each partition's detector from the bars just before the group's committed offset.
 
-    Kafka still holds bars that were already processed, so reading them again restores each ticker's recent
-    history. Their alerts are discarded: those bars were fully handled before the commit. Partitions the
-    group has never committed are skipped, because the group reads them from the start anyway.
-    `consumer` must use the group's id (to look up its offsets) and is only assigned partitions, never
-    subscribed, so it does not join the group or commit anything. Returns the number of bars replayed.
+    `detectors` maps each partition to rebuild to its (fresh) detector. Kafka still holds bars that were
+    already processed, so reading them again restores each ticker's recent history. Their alerts are
+    discarded: those bars were fully handled before the commit. Partitions the group has never committed
+    are skipped, because the group reads them from the start anyway. `consumer` must use the group's id (to
+    look up its offsets) and is only assigned partitions, never subscribed, so it does not join the group or
+    commit anything. Returns the number of bars replayed.
     """
-    metadata = consumer.list_topics(topic, timeout=timeout).topics.get(topic)
-    if metadata is None or metadata.error is not None or not metadata.partitions:
+    partitions = [TopicPartition(topic, partition) for partition in sorted(detectors)]
+    if not partitions:
         return 0
-    partitions = [TopicPartition(topic, partition) for partition in sorted(metadata.partitions)]
     ends: dict[int, int] = {}
     starts: list[TopicPartition] = []
     for item in consumer.committed(partitions, timeout=timeout):
@@ -196,30 +239,26 @@ def warm_up(
                 bar = decode_bar(message.value())
             except DECODE_ERRORS:
                 continue  # already dead-lettered when it was first read
-            detector.observe(bar)
+            detectors[message.partition()].observe(bar)
             replayed += 1
     return replayed
 
 
-def build_handler(settings: KafkaSettings) -> Callable[[list[BarEvent]], None]:
+def build_handler(settings: KafkaSettings, group_id: str = ALERT_PROCESSOR_GROUP) -> AlertProcessor:
     from confluent_kafka import Consumer, Producer
 
     from app.streaming.consumer import consumer_config
     from app.streaming.producer import producer_config
 
-    detector = IntradayAlertDetector()
-    reader = Consumer(consumer_config(settings, ALERT_PROCESSOR_GROUP, role="intraday-alerts-warmup"))
-    try:
-        replayed = warm_up(detector, reader, settings.bars_topic)
-    finally:
-        reader.close()
-    logger.info("Rebuilt alert state from %d earlier bars", replayed)
+    def rebuild(detectors: Mapping[int, IntradayAlertDetector]) -> int:
+        reader = Consumer(consumer_config(settings, group_id, role="intraday-alerts-warmup"))
+        try:
+            return warm_up(detectors, reader, settings.bars_topic)
+        finally:
+            reader.close()
+
     publisher = AlertPublisher(Producer(producer_config(settings, role="intraday-alerts")), settings.alerts_topic)
-
-    def handle(bars: list[BarEvent]) -> None:
-        process_bars(detector, publisher, bars)
-
-    return handle
+    return AlertProcessor(publisher, rebuild)
 
 
 def main() -> int:

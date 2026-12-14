@@ -17,9 +17,9 @@ from app.db.models import Base
 from app.db.session import get_db
 from app.main import app
 from app.streaming import gateway
-from app.streaming.alerts import IntradayAlertDetector, process_bars, warm_up
+from app.streaming.alerts import AlertProcessor, IntradayAlertDetector, process_bars, warm_up
 from app.streaming.config import DEAD_LETTER_TOPIC
-from app.streaming.consumer import DeadLetterQueue, run_consumer
+from app.streaming.consumer import DeadLetterQueue, Record, run_consumer
 from app.streaming.events import AlertEvent, BarEvent, decode_bar, encode_alert, encode_bar
 from app.streaming.gateway import BarHub
 from app.streaming.producer import AlertPublisher
@@ -63,22 +63,32 @@ class _Message:
 
 
 class _Consumer:
-    """Hands out prepared batches, then asks the loop to stop."""
+    """Hands out prepared batches, then asks the loop to stop. A ("assign" | "revoke", partitions) step runs that
+    rebalance callback instead, the way the real client does inside consume()."""
 
-    def __init__(self, batches: list[list[_Message]], stop: threading.Event, commit_error: KafkaError | None = None) -> None:
+    def __init__(
+        self, batches: list[Any], stop: threading.Event, commit_error: KafkaError | None = None
+    ) -> None:
         self.batches, self.stop, self.commit_error = batches, stop, commit_error
         self.commits = 0
         self.closed = False
         self.subscribed: list[str] = []
+        self.callbacks: dict[str, Any] = {}
 
-    def subscribe(self, topics: list[str]) -> None:
+    def subscribe(self, topics: list[str], **callbacks: Any) -> None:
         self.subscribed = topics
+        self.callbacks = callbacks
 
     def consume(self, num_messages: int = 1, timeout: float = 1) -> list[_Message]:
         if not self.batches:
             self.stop.set()
             return []
-        return self.batches.pop(0)
+        step = self.batches.pop(0)
+        if isinstance(step, tuple):
+            kind, partitions = step
+            self.callbacks[f"on_{kind}"](self, [TopicPartition("market.bars.1m", partition) for partition in partitions])
+            return []
+        return step
 
     def commit(self, asynchronous: bool = True) -> None:
         if self.commit_error is not None:
@@ -131,6 +141,7 @@ def test_offsets_are_committed_only_after_each_batch_is_handled() -> None:
         handled.append([bar.timestamp[11:16] for bar in bars])
 
     stats = run_consumer(consumer, ["market.bars.1m"], decode_bar, handle, DeadLetterQueue(_Producer(), DEAD_LETTER_TOPIC), stop=stop)
+    assert consumer.callbacks == {}  # a stateless handler does not care which partitions it owns
 
     assert handled == [["15:00", "15:01"], ["15:02"]]
     assert consumer.commits == 2
@@ -382,13 +393,85 @@ def test_an_alert_kafka_rejected_fails_the_batch_but_not_later_batches() -> None
     assert process_bars(detector, publisher, [_bar(26, volume=6_000)]) == 1  # the earlier failure is not held against it
 
 
+class _RecordingProcessor:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, Any]] = []
+
+    def process(self, records: list[Record[BarEvent]]) -> None:
+        self.events.append(("process", [(record.partition, record.value.timestamp[11:16]) for record in records]))
+
+    def on_assign(self, partitions: list[int]) -> None:
+        self.events.append(("assign", partitions))
+
+    def on_revoke(self, partitions: list[int]) -> None:
+        self.events.append(("revoke", partitions))
+
+
+def test_a_stateful_processor_hears_about_partitions_before_and_after_their_messages() -> None:
+    stop = threading.Event()
+    processor = _RecordingProcessor()
+    batch = [_Message(encode_bar(_bar(0))[1], partition=3), _Message(encode_bar(_bar(1, ticker="AAPL"))[1], partition=0)]
+    consumer = _Consumer([("assign", [0, 3]), batch, ("revoke", [3])], stop)
+
+    run_consumer(consumer, ["market.bars.1m"], decode_bar, processor, DeadLetterQueue(_Producer(), DEAD_LETTER_TOPIC), stop=stop)
+
+    assert processor.events == [("assign", [0, 3]), ("process", [(3, "15:00"), (0, "15:01")]), ("revoke", [3])]
+    assert consumer.callbacks["on_lost"] is consumer.callbacks["on_revoke"]  # lost partitions are dropped too
+
+
+def _rebuild_from(kafka: dict[int, list[BarEvent]], calls: list[list[int]]) -> Any:
+    """A stand-in for warm_up: replays what Kafka holds before the committed offset of each partition."""
+
+    def rebuild(detectors: dict[int, IntradayAlertDetector]) -> int:
+        calls.append(sorted(detectors))
+        for partition, detector in detectors.items():
+            for bar in kafka.get(partition, []):
+                detector.observe(bar)
+        return sum(len(kafka.get(partition, [])) for partition in detectors)
+
+    return rebuild
+
+
+def test_alert_processor_keeps_separate_state_for_each_partition() -> None:
+    calls: list[list[int]] = []
+    producer = _Producer()
+    processor = AlertProcessor(AlertPublisher(producer, "alerts.intraday"), _rebuild_from({0: _quiet_history()}, calls))
+
+    processor.on_assign([0, 1])
+    processor.process([Record(0, _bar(25, volume=5_000)), Record(1, _bar(25, ticker="AAPL", volume=5_000))])
+
+    assert calls == [[0, 1]]
+    assert processor.partitions == [0, 1]
+    # MSFT's partition was rebuilt with 25 quiet minutes, so its spike stands out; AAPL has no history yet.
+    assert [message["key"] for message in producer.produced] == [b"MSFT"]
+
+
+def test_a_partition_that_moves_away_and_back_is_rebuilt_instead_of_reusing_stale_memory() -> None:
+    quiet = _quiet_history()  # volume 1,000 a minute
+    busy = [_bar(minute, close=100.0 if minute % 2 == 0 else 100.1, volume=10_000) for minute in range(25, 55)]
+    kafka = {0: quiet}
+    calls: list[list[int]] = []
+    producer = _Producer()
+    processor = AlertProcessor(AlertPublisher(producer, "alerts.intraday"), _rebuild_from(kafka, calls))
+
+    processor.on_assign([0])
+    processor.on_revoke([0])
+    assert processor.partitions == []
+    # Another member owned partition 0 for 30 minutes, when volume settled at 10,000 a minute, then it came back.
+    kafka[0] = [*quiet, *busy]
+    processor.on_assign([0])
+    processor.process([Record(0, _bar(55, close=100.1, volume=12_000))])
+
+    assert calls == [[0], [0]]
+    # 12,000 is ordinary next to the last 30 minutes. Memory from before the move (1,000 a minute) would have
+    # called it a 12x volume spike.
+    assert producer.produced == []
+
+
 class _WarmUpConsumer:
     def __init__(self, committed: dict[int, int], watermarks: dict[int, tuple[int, int]], messages: list[_Message]) -> None:
         self.committed_offsets, self.watermarks, self.messages = committed, watermarks, messages
         self.assigned: list[tuple[int, int]] = []
-
-    def list_topics(self, topic: str, timeout: float = 10) -> Any:
-        return type("Metadata", (), {"topics": {topic: _TopicMeta(sorted(self.committed_offsets))}})()
 
     def committed(self, partitions: list[TopicPartition], timeout: float = 10) -> list[TopicPartition]:
         return [TopicPartition(item.topic, item.partition, self.committed_offsets[item.partition]) for item in partitions]
@@ -417,7 +500,7 @@ def test_restart_rebuilds_detector_state_so_a_redelivered_batch_still_alerts() -
     consumer = _WarmUpConsumer(committed={0: 25, 1: -1}, watermarks={0: (0, 26), 1: (0, 0)}, messages=log)
     detector = IntradayAlertDetector()
 
-    replayed = warm_up(detector, consumer, "market.bars.1m")
+    replayed = warm_up({0: detector, 1: IntradayAlertDetector()}, consumer, "market.bars.1m")
 
     assert replayed == 25  # stops at the committed offset; the spike is left for the normal loop
     assert consumer.assigned == [(0, 0)]  # partition 1 was never committed, so the group reads it from the start anyway
@@ -428,14 +511,14 @@ def test_warm_up_reads_only_a_bounded_tail_of_each_partition() -> None:
     log = _partition_log(_quiet_history())
     consumer = _WarmUpConsumer(committed={0: 25}, watermarks={0: (0, 25)}, messages=log)
 
-    assert warm_up(IntradayAlertDetector(), consumer, "market.bars.1m", messages_per_partition=10) == 10
+    assert warm_up({0: IntradayAlertDetector()}, consumer, "market.bars.1m", messages_per_partition=10) == 10
     assert consumer.assigned == [(0, 15)]
 
 
 def test_warm_up_does_nothing_for_a_group_that_has_never_committed() -> None:
     consumer = _WarmUpConsumer(committed={0: -1001}, watermarks={0: (0, 25)}, messages=_partition_log(_quiet_history()))
 
-    assert warm_up(IntradayAlertDetector(), consumer, "market.bars.1m") == 0
+    assert warm_up({0: IntradayAlertDetector()}, consumer, "market.bars.1m") == 0
     assert consumer.assigned == []
 
 

@@ -7,6 +7,7 @@ creates its own uniquely named topics and consumer groups, so tests never see ea
 import asyncio
 import os
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -20,9 +21,9 @@ from sqlalchemy.pool import StaticPool
 
 from app.db import models
 from app.db.models import Base
-from app.streaming.alerts import IntradayAlertDetector, process_bars, warm_up
+from app.streaming.alerts import IntradayAlertDetector, build_handler, process_bars
 from app.streaming.config import KafkaSettings
-from app.streaming.consumer import DeadLetterQueue, consumer_config, run_consumer
+from app.streaming.consumer import DeadLetterQueue, PartitionedProcessor, Record, consumer_config, run_consumer
 from app.streaming.events import BarEvent, decode_alert, decode_bar
 from app.streaming.gateway import BarHub, gateway_consumer_config
 from app.streaming.producer import AlertPublisher, BarPublisher, producer_config
@@ -87,28 +88,100 @@ def _read_all(settings: KafkaSettings, topic: str, expected: int, timeout: float
     return messages
 
 
+class _Tracked:
+    """Wraps a stateful processor to count what it handles and which partitions it owns (read from other threads)."""
+
+    def __init__(self, inner: PartitionedProcessor, on_record: Callable[[list], None] = lambda values: None) -> None:
+        self._inner, self._on_record = inner, on_record
+        self._lock = threading.Lock()
+        self._owned: set[int] = set()
+        self.processed = 0
+
+    def owned(self) -> set[int]:
+        with self._lock:
+            return set(self._owned)
+
+    def process(self, records: list[Record]) -> None:
+        self._inner.process(records)
+        self.processed += len(records)
+        self._on_record([record.value for record in records])
+
+    def on_assign(self, partitions: list[int]) -> None:
+        self._inner.on_assign(partitions)
+        with self._lock:
+            self._owned.update(partitions)
+
+    def on_revoke(self, partitions: list[int]) -> None:
+        self._inner.on_revoke(partitions)
+        with self._lock:
+            self._owned.difference_update(partitions)
+
+
 def _consume_group(
-    settings: KafkaSettings, group: str, topic: str, decode: Callable, handle: Callable, *, until: int, timeout: float = 30
+    settings: KafkaSettings, group: str, topic: str, decode: Callable, handle: Callable | PartitionedProcessor, *, until: int,
+    timeout: float = 30
 ):
     """Run the real consumer loop until `until` items are handled (or time runs out)."""
     stop = threading.Event()
     seen: list = []
 
-    def handle_and_count(items: list) -> None:
-        handle(items)
+    def count(items: list) -> None:
         seen.extend(items)
         if len(seen) >= until:
             stop.set()
 
+    def handle_and_count(items: list) -> None:
+        assert callable(handle)
+        handle(items)
+        count(items)
+
+    handler = _Tracked(handle, count) if isinstance(handle, PartitionedProcessor) else handle_and_count
     timer = threading.Timer(timeout, stop.set)
     timer.start()
     try:
         consumer = Consumer(consumer_config(settings, group, role="it"))
         dlq = DeadLetterQueue(Producer(producer_config(settings, role="it-dlq")), settings.dead_letter_topic)
-        stats = run_consumer(consumer, [topic], decode, handle_and_count, dlq, stop=stop, batch_size=100)
+        stats = run_consumer(consumer, [topic], decode, handler, dlq, stop=stop, batch_size=100)
     finally:
         timer.cancel()
     return stats, seen
+
+
+def _wait_for(condition: Callable[[], bool], what: str, timeout: float = 45) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        time.sleep(0.2)
+    raise AssertionError(f"Timed out waiting for {what}")
+
+
+class _AlertMember:
+    """One alert-processor process in the group, running the real consumer loop on a thread."""
+
+    def __init__(self, settings: KafkaSettings, group: str) -> None:
+        self.tracked = _Tracked(build_handler(settings, group))
+        self._settings, self._group = settings, group
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self.error: BaseException | None = None
+
+    def _run(self) -> None:
+        try:
+            consumer = Consumer(consumer_config(self._settings, self._group, role="it-member"))
+            dlq = DeadLetterQueue(Producer(producer_config(self._settings, role="it-dlq")), self._settings.dead_letter_topic)
+            run_consumer(consumer, [self._settings.bars_topic], decode_bar, self.tracked, dlq, stop=self._stop, batch_size=100)
+        except BaseException as exc:  # surfaced by the test, which runs on another thread
+            self.error = exc
+
+    def __enter__(self) -> "_AlertMember":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._stop.set()
+        self._thread.join(30)
+        assert self.error is None, self.error
 
 
 def test_bars_for_one_ticker_share_a_partition_and_keep_their_order(settings: KafkaSettings) -> None:
@@ -205,20 +278,40 @@ def test_a_restarted_alert_processor_rebuilds_its_state_and_still_alerts_on_the_
     committer.commit(offsets=[TopicPartition(settings.bars_topic, partition, 25)], asynchronous=False)
     committer.close()
 
-    detector = IntradayAlertDetector()  # a fresh process: empty memory
-    reader = Consumer(consumer_config(settings, group, role="it-warmup"))
-    try:
-        assert warm_up(detector, reader, settings.bars_topic) == 25
-    finally:
-        reader.close()
-    publisher = AlertPublisher(Producer(producer_config(settings, role="it-alerts")), settings.alerts_topic)
-    _, redelivered = _consume_group(
-        settings, group, settings.bars_topic, decode_bar, lambda bars: process_bars(detector, publisher, bars), until=1
-    )
+    # A fresh process has empty memory; Kafka assigning it the partitions is what rebuilds it.
+    _, redelivered = _consume_group(settings, group, settings.bars_topic, decode_bar, build_handler(settings, group), until=1)
 
     assert [bar.timestamp for bar in redelivered] == [_bar(25).timestamp]
     alerts = _read_all(settings, settings.alerts_topic, expected=1)
     assert [decode_alert(message.value()).code for message in alerts] == ["volume_spike"]
+
+
+def test_a_partition_moved_to_a_new_member_arrives_with_its_state_rebuilt(settings: KafkaSettings) -> None:
+    tickers = ["MSFT", "AAPL", "NVDA", "AMD", "TSLA", "META", "AMZN", "GOOG"]
+    quiet = [_bar(minute, ticker=ticker, close=100.0 if minute % 2 == 0 else 100.1) for minute in range(25) for ticker in tickers]
+    _publish(settings, quiet)
+    partition_of = {message.key().decode(): message.partition() for message in _read_all(settings, settings.bars_topic, len(quiet))}
+    assert set(partition_of.values()) == {0, 1, 2}  # every partition holds some ticker's history
+    group = f"{settings.client_id}-alerts"
+
+    with _AlertMember(settings, group) as first:
+        _wait_for(lambda: first.tracked.processed == len(quiet), "the first member to process the history")
+        with _AlertMember(settings, group) as second:
+            # Kafka splits the partitions between the two members: some move from the first to the second.
+            _wait_for(lambda: bool(second.tracked.owned()) and not first.tracked.owned() & second.tracked.owned(), "a rebalance")
+            moved = min(second.tracked.owned())
+            ticker = next(name for name, partition in partition_of.items() if partition == moved)
+
+            _publish(settings, [_bar(25, ticker=ticker, volume=5_000)])
+            alerts = _read_all(settings, settings.alerts_topic, expected=1)
+
+            # The second member never saw this ticker's bars, yet it spots the spike: on assignment it rebuilt the
+            # partition's state from Kafka. Without that it would have no history and stay silent.
+            assert [(decode_alert(message.value()).ticker, decode_alert(message.value()).code) for message in alerts] == [
+                (ticker, "volume_spike")
+            ]
+            assert second.tracked.processed == 1
+            assert moved not in first.tracked.owned()
 
 
 def test_live_chart_gateway_streams_new_bars_to_subscribers(settings: KafkaSettings) -> None:
@@ -239,3 +332,4 @@ def test_live_chart_gateway_streams_new_bars_to_subscribers(settings: KafkaSetti
             await hub.stop()
 
     assert asyncio.run(scenario()).ticker == "MSFT"
+
