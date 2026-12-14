@@ -6,7 +6,10 @@ import { getIntradayAlerts } from "@/lib/api";
 vi.mock("@/lib/api", () => ({ getIntradayAlerts: vi.fn() }));
 const mockedAlerts = vi.mocked(getIntradayAlerts);
 
-beforeEach(() => mockedAlerts.mockReset());
+// Braces matter: a function returned from beforeEach runs as cleanup, and mockReset() returns the mock.
+beforeEach(() => {
+  mockedAlerts.mockReset();
+});
 afterEach(cleanup);
 
 describe("IntradayAlerts", () => {
@@ -39,6 +42,16 @@ describe("IntradayAlerts", () => {
     expect(await screen.findByText("Intraday volume spike")).toBeTruthy();
     expect(screen.getByText(/5\.0x the average of the previous 25 minutes/)).toBeTruthy();
     expect(screen.getByText("MSFT").getAttribute("href")).toBe("/research/MSFT");
+  });
+
+  it("shows an error when the first request fails instead of hiding the section", async () => {
+    mockedAlerts.mockImplementation(async () => {
+      throw new Error("Backend unavailable");
+    });
+
+    render(<IntradayAlerts />);
+
+    expect((await screen.findByRole("alert")).textContent).toBe("Intraday alerts unavailable: Backend unavailable");
   });
 
   it("says so when streaming is on but nothing has triggered", async () => {

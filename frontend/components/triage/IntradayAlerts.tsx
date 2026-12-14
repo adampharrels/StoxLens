@@ -37,7 +37,15 @@ export function IntradayAlerts() {
     };
   }, []);
 
-  if (!data?.streaming_enabled) return null;
+  if (!data) {
+    // A failed first request must not look the same as streaming being off.
+    return error ? (
+      <div className="mb-6 max-w-[820px] text-xs text-red" role="alert">
+        Intraday alerts unavailable: {error}
+      </div>
+    ) : null;
+  }
+  if (!data.streaming_enabled) return null;
 
   return (
     <section className="mb-6 max-w-[820px] border-y border-border py-4">
