@@ -18,6 +18,7 @@ from typing import Any, Protocol
 
 from websockets.exceptions import WebSocketException
 
+from app.env import load_env
 from app.services.alpaca_stream import stream_alpaca_events
 from app.streaming.events import BarEvent, bar_event_from_alpaca
 
@@ -138,6 +139,7 @@ def main() -> int:
     from app.streaming.topics import ensure_topics, topic_specs
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    load_env()
     settings = kafka_settings()
     if settings is None:
         logger.error("Set KAFKA_BOOTSTRAP_SERVERS to run the ingestor.")

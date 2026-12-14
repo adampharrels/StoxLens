@@ -318,7 +318,8 @@ Alpaca's always-on test stream.
 
 To run the workers on your machine against the Compose broker, use `KAFKA_BOOTSTRAP_SERVERS=localhost:9094`
 and start each with `python -m app.streaming.ingestor`, `python -m app.streaming.bar_store`,
-`python -m app.streaming.alerts` and `python -m app.streaming.alert_store`.
+`python -m app.streaming.alerts` and `python -m app.streaming.alert_store`. Like the web server, they read
+the repo's `.env`; variables set in the shell take priority.
 
 Replay: Kafka keeps messages after they are read, so a stopped consumer group can be rewound and will
 re-process history when it restarts, for example to try new alert rules on last week's bars:

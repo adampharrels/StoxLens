@@ -1,12 +1,15 @@
 import asyncio
 import json
+import os
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 import pytest
 from confluent_kafka import KafkaError, KafkaException
 
+from app.env import load_env
 from app.services import alpaca_stream
+from app.streaming import config, ingestor, replay, worker
 from app.streaming.config import ALERTS_TOPIC, BARS_TOPIC, DEAD_LETTER_TOPIC, KafkaSettings, kafka_settings
 from app.streaming.events import UnsupportedSchemaError, bar_event_from_alpaca, decode_bar, encode_bar
 from app.streaming.ingestor import FatalStreamError, ingest_once, run_ingestor, stream_tickers
@@ -327,3 +330,44 @@ def test_stream_reports_alpaca_errors_without_leaking_provider_text(fake_alpaca)
     assert events[-1]["type"] == "error"
     assert events[-1]["code"] == 406
     assert "connection limit exceeded" not in events[-1]["message"]
+
+
+def test_load_env_fills_missing_variables_without_overriding(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("STOXLENS_TEST_FROM_FILE=file\nSTOXLENS_TEST_ALREADY_SET=file\n")
+    monkeypatch.setenv("STOXLENS_TEST_FROM_FILE", "placeholder")
+    monkeypatch.delenv("STOXLENS_TEST_FROM_FILE")  # registered with monkeypatch, so it is removed again afterwards
+    monkeypatch.setenv("STOXLENS_TEST_ALREADY_SET", "shell")
+
+    load_env(env_file)
+
+    assert os.environ["STOXLENS_TEST_FROM_FILE"] == "file"
+    assert os.environ["STOXLENS_TEST_ALREADY_SET"] == "shell"
+
+
+@pytest.mark.parametrize(
+    ("entry_point", "settings_module"),
+    [
+        (lambda: ingestor.main(), config),
+        (lambda: replay.main(["--group", "intraday-alerts", "--from-beginning"]), config),
+        (
+            lambda: worker.run_consumer_process(
+                role="bar-store",
+                group_id="bar-store",
+                topic=lambda s: s.bars_topic,
+                decode=decode_bar,
+                build_handler=lambda s: lambda batch: None,
+            ),
+            worker,
+        ),
+    ],
+    ids=["ingestor", "replay", "consumer"],
+)
+def test_worker_entry_points_load_env_before_reading_settings(monkeypatch, entry_point, settings_module):
+    calls: list[str] = []
+    for module in (ingestor, replay, worker):
+        monkeypatch.setattr(module, "load_env", lambda: calls.append("load_env"))
+    monkeypatch.setattr(settings_module, "kafka_settings", lambda: calls.append("kafka_settings"))
+
+    assert entry_point() == 2  # no settings, so each exits before connecting
+    assert calls == ["load_env", "kafka_settings"]

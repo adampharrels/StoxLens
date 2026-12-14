@@ -4,6 +4,7 @@ import logging
 import threading
 from collections.abc import Callable
 
+from app.env import load_env
 from app.streaming.config import KafkaSettings, kafka_settings
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,7 @@ def run_consumer_process[T](
     from app.streaming.topics import ensure_topics, topic_specs
 
     configure_logging()
+    load_env()
     settings = kafka_settings()
     if settings is None:
         logger.error("Set KAFKA_BOOTSTRAP_SERVERS to run the %s consumer.", role)

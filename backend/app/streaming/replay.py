@@ -19,6 +19,8 @@ from typing import Any, Protocol
 
 from confluent_kafka import TopicPartition
 
+from app.env import load_env
+
 
 class ReplayConsumer(Protocol):
     def list_topics(self, *args: Any, **kwargs: Any) -> Any: ...
@@ -78,6 +80,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Show the new offsets without committing them")
     args = parser.parse_args(argv)
 
+    load_env()
     settings = kafka_settings()
     if settings is None:
         print("Set KAFKA_BOOTSTRAP_SERVERS first.", file=sys.stderr)

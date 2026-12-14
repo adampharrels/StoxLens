@@ -1,13 +1,13 @@
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
 
-from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+from app.env import load_env
+
+load_env()
 
 from app.api.routes import alerts, candles, chart, compare, news, reports, research, triage, valuation, watchlist
 from app.db.session import init_db
