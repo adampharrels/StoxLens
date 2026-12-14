@@ -1,9 +1,12 @@
 import asyncio
 import json
 import os
+import ssl
 from collections.abc import AsyncIterator, Sequence
+from functools import cache
 from typing import Any
 
+import certifi
 import websockets
 
 
@@ -43,6 +46,20 @@ def alpaca_stream_url() -> str:
     if feed not in SUPPORTED_ALPACA_FEEDS:
         raise AlpacaStreamConfigError(f"Unsupported Alpaca data feed: {feed}")
     return f"wss://stream.data.alpaca.markets/v2/{feed}"
+
+
+def alpaca_ssl_context(url: str) -> ssl.SSLContext | None:
+    """TLS settings for the Alpaca socket, verified against certifi's CA bundle (the one requests already uses).
+
+    Python from the python.org installer on macOS ships without CA certificates, so the default store fails with
+    CERTIFICATE_VERIFY_FAILED there. Plain ws:// URLs (local test servers) take no TLS settings.
+    """
+    return _certifi_context() if url.startswith("wss://") else None
+
+
+@cache
+def _certifi_context() -> ssl.SSLContext:
+    return ssl.create_default_context(cafile=certifi.where())
 
 
 def _as_float(value: Any) -> float:
@@ -90,7 +107,8 @@ async def stream_alpaca_events(symbols: Sequence[str]) -> AsyncIterator[dict[str
     source = f"alpaca_{alpaca_feed()}"
 
     # Keep Alpaca credentials server-side; browsers only connect to the FastAPI WebSocket proxy.
-    async with websockets.connect(alpaca_stream_url()) as alpaca:
+    url = alpaca_stream_url()
+    async with websockets.connect(url, ssl=alpaca_ssl_context(url)) as alpaca:
         yield {"type": "status", "ticker": label, "message": f"Connected to Alpaca {alpaca_feed()} stream."}
         await alpaca.send(json.dumps({"action": "auth", "key": key_id, "secret": secret_key}))
         authenticated = False

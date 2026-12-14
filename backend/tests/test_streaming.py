@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import ssl
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
@@ -246,6 +247,7 @@ def test_reconnects_with_exponential_backoff_that_resets_after_a_working_connect
 class _FakeAlpacaSocket:
     def __init__(self, messages: list[Any]) -> None:
         self.sent: list[dict[str, Any]] = []
+        self.connect_kwargs: dict[str, Any] = {}
         self._messages = [json.dumps(message) for message in messages]
 
     async def __aenter__(self) -> "_FakeAlpacaSocket":
@@ -285,10 +287,16 @@ def fake_alpaca(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("ALPACA_API_KEY_ID", "key")
     monkeypatch.setenv("ALPACA_API_SECRET_KEY", "secret")
     monkeypatch.delenv("ALPACA_DATA_FEED", raising=False)
+    monkeypatch.delenv("ALPACA_STREAM_URL", raising=False)
 
     def install(messages: list[Any]) -> _FakeAlpacaSocket:
         socket = _FakeAlpacaSocket(messages)
-        monkeypatch.setattr(alpaca_stream.websockets, "connect", lambda url: socket)
+
+        def connect(url: str, **kwargs: Any) -> _FakeAlpacaSocket:
+            socket.connect_kwargs = {"url": url, **kwargs}
+            return socket
+
+        monkeypatch.setattr(alpaca_stream.websockets, "connect", connect)
         return socket
 
     return install
@@ -307,6 +315,8 @@ def test_one_connection_subscribes_to_every_symbol(fake_alpaca) -> None:
     assert socket.sent[0] == {"action": "auth", "key": "key", "secret": "secret"}
     assert socket.sent[1] == {"action": "subscribe", "bars": ["MSFT", "AAPL"]}
     assert [event["ticker"] for event in events if event["type"] == "bar"] == ["MSFT", "AAPL"]  # TSLA not subscribed
+    assert socket.connect_kwargs["url"] == "wss://stream.data.alpaca.markets/v2/iex"
+    assert isinstance(socket.connect_kwargs["ssl"], ssl.SSLContext)
 
 
 def test_single_ticker_chart_stream_keeps_its_messages(fake_alpaca) -> None:
@@ -371,3 +381,13 @@ def test_worker_entry_points_load_env_before_reading_settings(monkeypatch, entry
 
     assert entry_point() == 2  # no settings, so each exits before connecting
     assert calls == ["load_env", "kafka_settings"]
+
+
+def test_alpaca_tls_uses_certifi_bundle_for_secure_urls_only() -> None:
+    context = alpaca_stream.alpaca_ssl_context("wss://stream.data.alpaca.markets/v2/iex")
+
+    assert context is not None
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname
+    assert context.cert_store_stats()["x509_ca"] > 0  # CA certificates loaded even where Python ships none
+    assert alpaca_stream.alpaca_ssl_context("ws://127.0.0.1:8765") is None
