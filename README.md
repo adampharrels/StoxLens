@@ -321,6 +321,15 @@ and start each with `python -m app.streaming.ingestor`, `python -m app.streaming
 `python -m app.streaming.alerts` and `python -m app.streaming.alert_store`. Like the web server, they read
 the repo's `.env`; variables set in the shell take priority.
 
+Without Docker, `scripts/kafka-local.sh` runs the same single-node Kafka on `localhost:9092`. It needs
+Java 17 or newer, downloads Kafka into `~/kafka` on the first run (checksum-verified), and keeps messages
+in `~/kafka/data`; delete that folder to start with no topics. Then, from `backend/`:
+
+```bash
+KAFKA_BOOTSTRAP_SERVERS=localhost:9092 ALPACA_DATA_FEED=test STREAM_TICKERS=FAKEPACA python -m app.streaming.ingestor
+KAFKA_BOOTSTRAP_SERVERS=localhost:9092 python -m app.streaming.alerts
+```
+
 Replay: Kafka keeps messages after they are read, so a stopped consumer group can be rewound and will
 re-process history when it restarts, for example to try new alert rules on last week's bars:
 
