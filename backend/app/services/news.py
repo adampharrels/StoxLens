@@ -2,7 +2,7 @@ import os
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from app.services.market_data import ALPHAVANTAGE_URL, MarketDataError, RateLimitError
+from app.services.market_data import ALPHAVANTAGE_URL, MarketDataError, RateLimitError, provider_request_error
 
 NEWS_CACHE_TTL = timedelta(minutes=30)
 NEWS_LOOKBACK = timedelta(hours=168)
@@ -117,7 +117,7 @@ def _fetch_alphavantage_news(ticker: str, *, lookback: timedelta) -> list[NewsAr
         response.raise_for_status()
         payload = response.json()
     except Exception as exc:
-        raise MarketDataError(f"Could not fetch news for {ticker}") from exc
+        raise MarketDataError(f"Could not fetch news for {ticker}") from provider_request_error(exc)
 
     note = payload.get("Note") or payload.get("Information")
     if note:
