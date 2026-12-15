@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import UTC, datetime, timedelta
 
 import pandas as pd
@@ -18,6 +19,19 @@ CACHE_TTL = timedelta(minutes=15)
 METADATA_MISS_TTL = timedelta(minutes=1)
 _price_cache: dict[str, tuple[datetime, pd.DataFrame]] = {}
 _metadata_cache: dict[str, tuple[datetime, dict]] = {}
+
+
+# Alpha Vantage takes its API key in the URL, and requests puts the URL in its error messages.
+_API_KEY_IN_TEXT = re.compile(r"(apikey=)[^&\s'\"<>)]+", re.IGNORECASE)
+
+
+class ProviderRequestError(Exception):
+    """Why a provider request failed, with API keys masked. Raised as the cause of a MarketDataError instead of the
+    original requests exception, so a logged traceback shows what went wrong without the key."""
+
+
+def provider_request_error(exc: Exception) -> ProviderRequestError:
+    return ProviderRequestError(_API_KEY_IN_TEXT.sub(r"\1***", f"{type(exc).__name__}: {exc}"))
 
 
 class MarketDataError(Exception):
@@ -120,7 +134,7 @@ def _get_alphavantage_payload(params: dict[str, str]) -> dict:
         response.raise_for_status()
         payload = response.json()
     except Exception as exc:
-        raise MarketDataError("Could not fetch Alpha Vantage data") from exc
+        raise MarketDataError("Could not fetch Alpha Vantage data") from provider_request_error(exc)
 
     if "Error Message" in payload:
         raise TickerNotFoundError(payload["Error Message"])
