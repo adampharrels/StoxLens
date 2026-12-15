@@ -1,6 +1,7 @@
 import type {
   AssumptionValue,
   DCFResponse,
+  IntradayAlertsResponse,
   PricePoint,
   ReportListItem,
   ResearchResponse,
@@ -115,6 +116,8 @@ export const updateWatchlistItem = (ticker: string, payload: WatchlistPayload) =
 export const removeWatchlistItem = (ticker: string) => deleteJson(`/api/watchlist/${encodeURIComponent(ticker)}`);
 
 export const getTriage = () => getJson<TriageResponse>("/api/triage");
+
+export const getIntradayAlerts = () => getJson<IntradayAlertsResponse>("/api/alerts/intraday");
 
 export const runTriage = () => postJson<TriageResponse>("/api/triage/run");
 

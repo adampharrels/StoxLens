@@ -1,6 +1,6 @@
 from datetime import date, datetime
 
-from sqlalchemy import BigInteger, Date, DateTime, Float, ForeignKey, Integer, String, Text, text
+from sqlalchemy import BigInteger, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON
@@ -138,3 +138,40 @@ class CompanyFinancials(Base):
     currency: Mapped[str] = mapped_column(String(12), default="")
     payload: Mapped[dict[str, object]] = mapped_column(JsonType)
     fetched_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive)
+
+
+class MinuteBar(Base):
+    """Live minute bars written by the Kafka bar-store consumer. One row per ticker per minute."""
+
+    __tablename__ = "minute_bars"
+    # The natural key doubles as the idempotency key: a redelivered bar updates its row instead of adding one.
+    __table_args__ = (UniqueConstraint("ticker", "minute", name="uq_minute_bars_ticker_minute"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ticker: Mapped[str] = mapped_column(String(24), index=True)
+    minute: Mapped[datetime] = mapped_column(DateTime, index=True)
+    open: Mapped[float] = mapped_column(Float)
+    high: Mapped[float] = mapped_column(Float)
+    low: Mapped[float] = mapped_column(Float)
+    close: Mapped[float] = mapped_column(Float)
+    volume: Mapped[int] = mapped_column(BigInteger)
+    trade_count: Mapped[int] = mapped_column(Integer, default=0)
+    vwap: Mapped[float] = mapped_column(Float)
+    source: Mapped[str] = mapped_column(String(40))
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive)
+
+
+class IntradayAlert(Base):
+    """Intraday alerts written by the Kafka alert-store consumer. One row per alert id."""
+
+    __tablename__ = "intraday_alerts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    alert_id: Mapped[str] = mapped_column(String(96), unique=True)
+    ticker: Mapped[str] = mapped_column(String(24), index=True)
+    minute: Mapped[datetime] = mapped_column(DateTime, index=True)
+    code: Mapped[str] = mapped_column(String(40))
+    label: Mapped[str] = mapped_column(String(80))
+    detail: Mapped[str] = mapped_column(Text)
+    impact: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive)

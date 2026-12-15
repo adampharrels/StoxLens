@@ -281,3 +281,18 @@ export interface DCFResponse {
   assumptions: Assumption[];
   result: DCFResult;
 }
+
+export interface IntradayAlert {
+  alert_id: string;
+  ticker: string;
+  minute: string;
+  code: string;
+  label: string;
+  detail: string;
+  impact: number;
+}
+
+export interface IntradayAlertsResponse {
+  streaming_enabled: boolean;
+  alerts: IntradayAlert[];
+}

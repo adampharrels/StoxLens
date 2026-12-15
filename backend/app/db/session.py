@@ -1,4 +1,5 @@
 import os
+import time
 from collections.abc import Generator
 from typing import Any
 
@@ -14,17 +15,26 @@ engine = create_engine(DATABASE_URL) if DATABASE_URL else None
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine) if engine else None
 
 
-def init_db() -> None:
+def init_db(attempts: int = 3) -> None:
     global SessionLocal, engine
-    if engine:
+    current = engine
+    if current is None:
+        return
+    for attempt in range(1, attempts + 1):
         try:
-            Base.metadata.create_all(bind=engine)
+            Base.metadata.create_all(bind=current)
             _ensure_company_metadata_columns()
             _ensure_watchlist_note_columns()
             _ensure_triage_snapshot_columns()
+            return
         except SQLAlchemyError as exc:
+            if attempt < attempts:
+                # The web server and the stream workers start together. On a fresh database another process
+                # can create a table between our existence check and our CREATE; the next attempt sees it.
+                time.sleep(0.5 * attempt)
+                continue
             print(f"Database unavailable; using in-memory report storage. Reason: {exc}")
-            engine.dispose()
+            current.dispose()
             engine = None
             SessionLocal = None
 

@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { IntradayAlerts } from "@/components/triage/IntradayAlerts";
 import { TriageLegend } from "@/components/triage/TriageLegend";
 import { TriageTable } from "@/components/triage/TriageTable";
 import { runTriage } from "@/lib/api";
@@ -84,6 +85,7 @@ export function TodayTriageClient({ initialData }: { initialData: TriageResponse
         </div>
       </div>
 
+      <IntradayAlerts />
       <TriageLegend />
       <TriageTable items={data.items} />
     </div>
