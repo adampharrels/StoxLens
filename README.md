@@ -362,8 +362,8 @@ consumer group keeps the full history in S3 as Parquet, where it is cheap to sto
 Athena or DuckDB (for example, to test a new alert rule on months of bars).
 
 ```text
-s3://<bucket>/<prefix>/bars/date=2026-12-15/p005-00000000000000000120.parquet
-                             └ UTC day      └ partition └ offset of the file's first bar
+s3://<bucket>/<prefix>/bars/date=2026-12-15/p005-00000000000000000120-00000000000000000479.parquet
+                             └ UTC day      └ partition └ first offset      └ last offset
 ```
 
 - **Batched.** Each partition's bars are buffered until the buffer is `ARCHIVE_FLUSH_SECONDS` old (default
@@ -371,9 +371,12 @@ s3://<bucket>/<prefix>/bars/date=2026-12-15/p005-00000000000000000120.parquet
   per bar would leave millions of tiny files that are slow and costly to query.
 - **Committed after the upload.** The partition's offset is committed only once its files are in S3, so a
   crash or failed upload means the bars are read again, never lost.
-- **No duplicates on a retry.** File names come from the data (day, partition, first offset), and a restart
-  resumes from the same committed offset, so a retried upload overwrites the same files with the same or
-  more rows. Every row also stores `kafka_partition` and `kafka_offset`.
+- **Files are never replaced.** A file's name holds the day, partition and offset range of its rows, so the
+  same name always means the same rows. A slow upload from a worker that has just lost its partition can
+  land after the new owner's files, but it cannot overwrite them.
+- **Retries can overlap.** A crash or rebalance between an upload and its commit means those bars are
+  archived again in a file with a wider or narrower range. Every row stores `kafka_partition` and
+  `kafka_offset`, so queries drop the repeats (the `stoxlens_bars_unique` view below does this).
 - **Columns:** `ticker`, `minute` (UTC), `open`, `high`, `low`, `close`, `volume`, `trade_count`, `vwap`,
   `source`, `event_id`, `kafka_partition`, `kafka_offset`.
 
@@ -381,7 +384,8 @@ AWS setup (once):
 
 1. Create a bucket in the S3 console (names are global, e.g. `stoxlens-<your-name>-market-data`), with
    "Block all public access" left on.
-2. In IAM, create a user for the archiver (no console access) with only this policy, replacing `BUCKET`:
+2. In IAM, create a user for the archiver (no console access) with only this policy, replacing `BUCKET`
+   with your bucket and `stoxlens` with your `ARCHIVE_S3_PREFIX` if you changed it:
 
    ```json
    {
@@ -405,7 +409,8 @@ KAFKA_BOOTSTRAP_SERVERS=localhost:9092 ARCHIVE_FLUSH_SECONDS=60 python -m app.st
 KAFKA_BOOTSTRAP_SERVERS=kafka:9092 docker compose --profile streaming --profile archive up --build
 ```
 
-Query it with Athena (replace `BUCKET`; partition projection finds new days without a crawler):
+Query it with Athena. Replace `BUCKET`, and `stoxlens` in both locations with your `ARCHIVE_S3_PREFIX` if you
+changed it; partition projection finds new days without a crawler:
 
 ```sql
 CREATE EXTERNAL TABLE stoxlens_bars (
@@ -424,8 +429,19 @@ TBLPROPERTIES (
   'storage.location.template' = 's3://BUCKET/stoxlens/bars/date=${date}/'
 );
 
+-- One row per Kafka message, dropping copies from retried uploads. "date" is in the window's PARTITION BY so a
+-- filter on it still reads only that day's files.
+CREATE OR REPLACE VIEW stoxlens_bars_unique AS
+SELECT ticker, minute, open, high, low, close, volume, trade_count, vwap, source, event_id,
+       kafka_partition, kafka_offset, "date"
+FROM (
+  SELECT *, row_number() OVER (PARTITION BY "date", kafka_partition, kafka_offset) AS copy
+  FROM stoxlens_bars
+)
+WHERE copy = 1;
+
 SELECT ticker, count(*) AS bars, max(high) AS high, min(low) AS low
-FROM stoxlens_bars
+FROM stoxlens_bars_unique
 WHERE "date" = '2026-12-15'
 GROUP BY ticker;
 ```
