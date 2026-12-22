@@ -157,7 +157,7 @@ def test_bars_wait_in_the_buffer_until_it_is_old_enough_then_land_as_one_file_an
     ]
     # Halfway to the flush age nothing is written; the clean stop at the end archives what is left.
     archiver, consumer, store, _ = _run(steps)
-    assert list(store.objects) == ["stoxlens/bars/date=2026-12-11/p000-00000000000000000000.parquet"]
+    assert list(store.objects) == ["stoxlens/bars/date=2026-12-11/p000-00000000000000000000-00000000000000000002.parquet"]
     assert [row["kafka_offset"] for row in _rows(store.objects[next(iter(store.objects))])] == [0, 1, 2]
     assert consumer.commits == [(0, 3)]  # the next offset to read, so a restart starts after the archived bars
     assert consumer.closed
@@ -176,9 +176,9 @@ def test_each_partition_flushes_on_its_own_schedule_and_commits_only_itself() ->
     # Partition 0 was archived and committed on its own first; the clean stop then archives what is left.
     assert consumer.commits == [(0, 11), (1, 8), (0, 12)]
     assert sorted(store.objects) == [
-        "stoxlens/bars/date=2026-12-11/p000-00000000000000000010.parquet",
-        "stoxlens/bars/date=2026-12-11/p000-00000000000000000011.parquet",
-        "stoxlens/bars/date=2026-12-11/p001-00000000000000000007.parquet",
+        "stoxlens/bars/date=2026-12-11/p000-00000000000000000010-00000000000000000010.parquet",
+        "stoxlens/bars/date=2026-12-11/p000-00000000000000000011-00000000000000000011.parquet",
+        "stoxlens/bars/date=2026-12-11/p001-00000000000000000007-00000000000000000007.parquet",
     ]
 
 
@@ -190,26 +190,46 @@ def test_a_full_buffer_flushes_without_waiting_for_its_age() -> None:
     assert len(store.objects) == 1
 
 
-def test_bars_from_two_utc_days_go_to_two_files_named_by_each_days_first_offset() -> None:
+def test_bars_from_two_utc_days_go_to_two_files_named_by_each_days_offsets() -> None:
     late = datetime(2026, 12, 11, 23, 58, tzinfo=UTC)
     steps: list[Any] = [[_msg(_bar(m, start=late), offset=100 + m) for m in range(4)]]  # 23:58, 23:59, 00:00, 00:01
     _, consumer, store, _ = _run(steps)
     assert sorted(store.objects) == [
-        "stoxlens/bars/date=2026-12-11/p000-00000000000000000100.parquet",
-        "stoxlens/bars/date=2026-12-12/p000-00000000000000000102.parquet",
+        "stoxlens/bars/date=2026-12-11/p000-00000000000000000100-00000000000000000101.parquet",
+        "stoxlens/bars/date=2026-12-12/p000-00000000000000000102-00000000000000000103.parquet",
     ]
     assert consumer.commits == [(0, 104)]
 
 
-def test_reprocessing_after_a_crash_rewrites_the_same_files_instead_of_adding_duplicates() -> None:
+def _deduplicated_offsets(store: _Store) -> list[int]:
+    """What a query sees after dropping repeats by (kafka_partition, kafka_offset)."""
+    return sorted({(row["kafka_partition"], row["kafka_offset"]) for body in store.objects.values() for row in _rows(body)})
+
+
+def test_reprocessing_after_a_crash_adds_an_overlapping_file_that_queries_deduplicate() -> None:
     first_try = [[_msg(_bar(m), offset=m) for m in range(3)]]
     _, _, store, _ = _run(first_try, store=_Store())
     # Suppose that run crashed after the upload but before the commit: the group re-reads from offset 0, and by
     # now more bars have arrived.
     retry = [[_msg(_bar(m), offset=m) for m in range(5)]]
     _, _, store, _ = _run(retry, store=store)
-    assert list(store.objects) == ["stoxlens/bars/date=2026-12-11/p000-00000000000000000000.parquet"]
-    assert [row["kafka_offset"] for row in _rows(store.objects[next(iter(store.objects))])] == [0, 1, 2, 3, 4]
+    assert sorted(store.objects) == [
+        "stoxlens/bars/date=2026-12-11/p000-00000000000000000000-00000000000000000002.parquet",
+        "stoxlens/bars/date=2026-12-11/p000-00000000000000000000-00000000000000000004.parquet",
+    ]
+    assert _deduplicated_offsets(store) == [(0, m) for m in range(5)]
+
+
+def test_a_late_upload_from_a_former_owner_cannot_replace_the_new_owners_committed_file() -> None:
+    store = _Store()
+    # The new owner re-read offsets 0-4, archived them and committed offset 5...
+    _, new_owner, store, _ = _run([[_msg(_bar(m), offset=m) for m in range(5)]], store=store)
+    assert new_owner.commits == [(0, 5)]
+    newest = dict(store.objects)
+    # ...then the old owner's slow upload of offsets 0-2 finally lands. Its name differs, so nothing is replaced.
+    _run([[_msg(_bar(m), offset=m) for m in range(3)]], store=store)
+    assert all(store.objects[key] == body for key, body in newest.items())
+    assert _deduplicated_offsets(store) == [(0, m) for m in range(5)]
 
 
 def test_a_failed_upload_commits_nothing_so_the_bars_are_read_again() -> None:
@@ -232,6 +252,17 @@ def test_unreadable_messages_are_dead_lettered_and_their_offsets_still_committed
     assert archiver.stats.dead_lettered == 1
 
 
+def test_a_volume_too_big_for_parquet_is_dead_lettered_instead_of_failing_the_upload_forever() -> None:
+    import json
+
+    huge = json.dumps({**json.loads(encode_bar(_bar(1))[1]), "volume": 2**63}).encode()
+    steps: list[Any] = [[_msg(_bar(0), offset=0), _Message(huge, partition=0, offset=1), _msg(_bar(2), offset=2)]]
+    archiver, consumer, store, producer = _run(steps)
+    assert [p["value"] for p in producer.produced] == [huge]
+    assert [row["kafka_offset"] for row in _rows(next(iter(store.objects.values())))] == [0, 2]
+    assert consumer.commits == [(0, 3)]
+
+
 def test_an_unconfirmed_dead_letter_write_blocks_the_commit() -> None:
     steps: list[Any] = [[_Message(b"not json", partition=0, offset=0)]]
     stop, clock = threading.Event(), _Clock()
@@ -249,7 +280,7 @@ def test_a_partition_that_moves_away_drops_its_buffer_without_writing_or_committ
     ]
     _, consumer, store, _ = _run(steps)
     assert consumer.commits == [(0, 1)]  # only the partition still owned is archived at the clean stop
-    assert list(store.objects) == ["stoxlens/bars/date=2026-12-11/p000-00000000000000000000.parquet"]
+    assert list(store.objects) == ["stoxlens/bars/date=2026-12-11/p000-00000000000000000000-00000000000000000000.parquet"]
 
 
 def test_parquet_files_carry_typed_columns_and_kafka_positions() -> None:
@@ -265,7 +296,7 @@ def test_parquet_files_carry_typed_columns_and_kafka_positions() -> None:
 
 
 def test_object_keys_sort_in_offset_order() -> None:
-    keys = [object_key("p", date(2026, 12, 11), 3, offset) for offset in (9, 10, 100)]
+    keys = [object_key("p", date(2026, 12, 11), 3, offset, offset + 5) for offset in (9, 10, 100)]
     assert keys == sorted(keys)
 
 
@@ -307,3 +338,30 @@ def test_main_checks_the_bucket_before_touching_kafka(monkeypatch: pytest.Monkey
 
     assert archiver.main() == 2
     assert "Cannot reach s3://not-mine" in caplog.text
+
+
+@pytest.mark.parametrize("problem", ["partial-credentials", "unknown-profile"])
+def test_main_stops_with_one_clear_line_when_the_s3_client_cannot_be_created(
+    problem: str, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    import boto3
+    from botocore.exceptions import PartialCredentialsError, ProfileNotFound
+
+    from app.streaming import archiver
+
+    errors = {
+        "partial-credentials": PartialCredentialsError(provider="env", cred_var="AWS_SECRET_ACCESS_KEY"),
+        "unknown-profile": ProfileNotFound(profile="missing"),
+    }
+    error = errors[problem]
+
+    def client(service: str) -> None:
+        raise error
+
+    monkeypatch.setattr("app.env.load_env", lambda: None)
+    monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:1")  # never contacted
+    monkeypatch.setenv("ARCHIVE_S3_BUCKET", "my-bucket")
+    monkeypatch.setattr(boto3, "client", client)
+
+    assert archiver.main() == 2
+    assert "Cannot reach s3://my-bucket" in caplog.text

@@ -9,10 +9,15 @@ It differs from the other consumers in two ways:
 - It commits per partition, and only after that partition's files are in S3. A crash before the upload leaves
   the offset where it was, so the bars are read again.
 
-Re-reading must not duplicate rows, so file names come from the data, not from when the upload happened:
-bars/date=<day>/p<partition>-<first offset of that day in the buffer>.parquet. After a restart the buffer
-starts at the same committed offset, so it produces the same names and overwrites the earlier files with a
-superset of their rows. Each row also carries its partition and offset, so a query can always deduplicate.
+A file, once written, is never replaced by different rows. Its name comes from the data: the day, the partition
+and the first and last offset it holds (bars/date=<day>/p<partition>-<first>-<last>.parquet), so the same name
+always means the same rows. That matters because S3 cannot tell which consumer owns a partition: an upload
+from a member that has just lost its partition can land after the new owner's files, and with a name that
+only held the first offset it could replace a larger file whose offsets were already committed.
+
+The price is overlap. A crash or rebalance between an upload and its commit means the bars are read again
+and archived again in a file with a different range. Every row carries its Kafka partition and offset, so
+queries drop the repeats (README: Archiving To Amazon S3).
 """
 
 import io
@@ -94,9 +99,9 @@ class ObjectStore(Protocol):
     def put_object(self, **kwargs: Any) -> Any: ...
 
 
-def object_key(prefix: str, day: date, partition: int, first_offset: int) -> str:
+def object_key(prefix: str, day: date, partition: int, first_offset: int, last_offset: int) -> str:
     # Hive-style date=... folders let Athena or DuckDB read only the days a query asks for.
-    return f"{prefix}/bars/date={day.isoformat()}/p{partition:03d}-{first_offset:020d}.parquet"
+    return f"{prefix}/bars/date={day.isoformat()}/p{partition:03d}-{first_offset:020d}-{last_offset:020d}.parquet"
 
 
 def to_parquet(partition: int, rows: list[tuple[int, BarEvent]]) -> bytes:
@@ -162,7 +167,7 @@ class S3Archiver:
 
     def run(self, stop: threading.Event) -> ArchiveStats:
         # Partitions that leave this member drop their buffers unsaved and uncommitted; the new owner re-reads
-        # them from the last commit and writes the same file names.
+        # them from the last commit.
         self._consumer.subscribe([self._topic], on_revoke=self._drop, on_lost=self._drop)
         try:
             while not stop.is_set():
@@ -213,7 +218,7 @@ class S3Archiver:
         for offset, bar in rows:
             by_day.setdefault(parse_minute(bar.timestamp).date(), []).append((offset, bar))
         for day, day_rows in by_day.items():
-            key = object_key(self._settings.prefix, day, partition, day_rows[0][0])
+            key = object_key(self._settings.prefix, day, partition, day_rows[0][0], day_rows[-1][0])
             self._store.put_object(Bucket=self._settings.bucket, Key=key, Body=to_parquet(partition, day_rows))
             logger.info("Archived %d bars to s3://%s/%s", len(day_rows), self._settings.bucket, key)
             self.stats.files += 1
@@ -250,9 +255,10 @@ def main() -> int:
     import boto3
     from botocore.exceptions import BotoCoreError, ClientError
 
-    s3 = boto3.client("s3")
     try:
-        # Fail now, with one clear line, rather than after the first buffer fills.
+        # Fail now, with one clear line, rather than after the first buffer fills. Creating the client can fail
+        # too, e.g. with an access key but no secret, or an AWS_PROFILE that does not exist.
+        s3 = boto3.client("s3")
         s3.head_bucket(Bucket=archive.bucket)
     except (BotoCoreError, ClientError) as exc:
         logger.error("Cannot reach s3://%s (check AWS credentials, region and bucket name): %s", archive.bucket, exc)
