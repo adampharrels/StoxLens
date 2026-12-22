@@ -171,8 +171,12 @@ def _validate(event: BarEvent | AlertEvent) -> None:
     parse_minute(event.timestamp)
 
 
+# Every integer field is stored as a signed 64-bit number (Postgres BIGINT, Parquet int64); JSON has no limit.
+INT64_MIN, INT64_MAX = -(2**63), 2**63 - 1
+
+
 def _is_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+    return isinstance(value, int) and not isinstance(value, bool) and INT64_MIN <= value <= INT64_MAX
 
 
 def _is_number(value: object) -> bool:
