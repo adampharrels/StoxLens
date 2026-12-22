@@ -22,6 +22,7 @@ from sqlalchemy.pool import StaticPool
 from app.db import models
 from app.db.models import Base
 from app.streaming.alerts import IntradayAlertDetector, build_handler, process_bars
+from app.streaming.archiver import ArchiveSettings, S3Archiver
 from app.streaming.config import KafkaSettings
 from app.streaming.consumer import DeadLetterQueue, PartitionedProcessor, Record, consumer_config, run_consumer
 from app.streaming.events import BarEvent, decode_alert, decode_bar
@@ -402,3 +403,47 @@ async def _until(condition: Callable[[], bool], timeout: float = 30) -> None:
         if time.monotonic() > deadline:
             raise AssertionError("Timed out")
         await asyncio.sleep(0.1)
+
+
+class _MemoryStore:
+    """Stands in for S3: keeps uploaded objects by key, as a bucket would."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes) -> None:  # noqa: N803 (boto3's argument names)
+        self.objects[Key] = Body
+
+
+def test_the_archiver_writes_every_bar_once_and_commits_past_them(settings: KafkaSettings) -> None:
+    import io
+
+    import pyarrow.parquet as pq
+
+    bars = [_bar(minute, ticker=ticker) for minute in range(20) for ticker in ("MSFT", "AAPL", "NVDA")]
+    _publish(settings, bars)
+    group = f"it-archiver-{uuid.uuid4().hex[:8]}"
+    store = _MemoryStore()
+    archive = ArchiveSettings(bucket="test", prefix="it", flush_seconds=0.5, max_records=1_000)
+
+    def run_once() -> None:
+        consumer = Consumer(consumer_config(settings, group, role="archiver"))
+        dlq = DeadLetterQueue(Producer(producer_config(settings, role="archiver-dlq")), settings.dead_letter_topic)
+        archiver = S3Archiver(consumer, settings.bars_topic, store, archive, dlq)
+        stop = threading.Event()
+        thread = threading.Thread(target=archiver.run, args=(stop,))
+        thread.start()
+        try:
+            _wait_for(lambda: archiver.stats.bars >= len(bars), "every bar to be archived")
+        finally:
+            stop.set()
+            thread.join(timeout=20)
+
+    run_once()
+    rows = [row for body in store.objects.values() for row in pq.read_table(io.BytesIO(body)).to_pylist()]
+    assert sorted(row["event_id"] for row in rows) == sorted(bar.event_id for bar in bars)
+
+    committed = Consumer({"bootstrap.servers": BOOTSTRAP, "group.id": group}).committed(
+        [TopicPartition(settings.bars_topic, partition) for partition in range(3)], timeout=10
+    )
+    assert sum(max(item.offset, 0) for item in committed) == len(bars)  # a restart would start after every bar

@@ -188,7 +188,7 @@ def run_consumer[T](
             # A poison message may only be skipped once its dead-letter copy is safely stored.
             if batch.dead_lettered and not dlq.confirm():
                 raise RuntimeError("Dead-letter writes were not confirmed; not committing this batch.")
-            _commit(consumer)
+            commit_offsets(consumer)
             stats.batches += 1
             stats.processed += len(batch.records)
             stats.dead_lettered += batch.dead_lettered
@@ -220,9 +220,14 @@ def _subscribe[T](
     return lambda records: stateless([record.value for record in records])
 
 
-def _commit(consumer: ConsumerLike) -> None:
+def commit_offsets(consumer: ConsumerLike, offsets: list[TopicPartition] | None = None) -> None:
+    """Commit synchronously: the consumed positions, or the given offsets. A commit refused because the group is
+    rebalancing is skipped (the next owner of those partitions redelivers from the last commit); others raise."""
     try:
-        consumer.commit(asynchronous=False)
+        if offsets is None:
+            consumer.commit(asynchronous=False)
+        else:
+            consumer.commit(offsets=offsets, asynchronous=False)
     except KafkaException as exc:
         error = exc.args[0] if exc.args else None
         if not isinstance(error, KafkaError):

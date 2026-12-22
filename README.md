@@ -24,6 +24,7 @@ The app is built as an internal analyst tool, not a marketing site. The frontend
 - Saved daily price history fetched from Alpha Vantage when configured
 - Live minute candlestick chart through an Alpaca WebSocket backend proxy
 - Optional Kafka streaming pipeline: one Alpaca connection fanned out to a minute-bar store, intraday alerts and the live chart
+- Optional Amazon S3 archive: every minute bar kept as date-partitioned Parquet, queryable with Athena
 - Momentum, trend, volatility, drawdown, RSI, and volume-trend signals
 - News-aware triage using Alpha Vantage news sentiment plus deterministic relevance rules
 - Optional structured research brief generation
@@ -39,7 +40,7 @@ backend/
   app/
     api/routes/        FastAPI route handlers
     services/          market data, signals, LLM, reports
-    streaming/         Kafka ingestor, consumers, alert processor, replay tool
+    streaming/         Kafka ingestor, consumers, alert processor, S3 archiver, replay tool
     db/                SQLAlchemy models and session setup
     schemas/           Pydantic response models
   requirements.txt
@@ -277,7 +278,8 @@ consumers read the same stream:
 Alpaca ──(1 connection)──> ingestor ──> market.bars.1m (6 partitions, keyed by ticker, kept 7 days)
                                           ├─> bar-store        ──> Postgres minute_bars
                                           ├─> intraday-alerts  ──> alerts.intraday ──> alert-store ──> Postgres ──> Today page
-                                          └─> chart gateway    ──> any number of live chart tabs
+                                          ├─> chart gateway    ──> any number of live chart tabs
+                                          └─> s3-archiver      ──> Amazon S3 (Parquet, kept after Kafka deletes)
               unreadable messages ──> market.bars.dlq
 API (watchlist edits) ──> watchlist.tickers (compacted) ──> ingestor (reconnects for new tickers), chart gateway
 ```
@@ -294,6 +296,7 @@ API (watchlist edits) ──> watchlist.tickers (compacted) ──> ingestor (re
 | `app.streaming.bar_store` | `bar-store` | Upserts bars into `minute_bars` on (ticker, minute) |
 | `app.streaming.alerts` | `intraday-alerts` | Keeps the last 30 bars per ticker in memory, split by partition: when Kafka assigns it a partition it rebuilds that partition's state from Kafka, and drops it when the partition moves away. Flags volume spikes and abnormal one-minute moves |
 | `app.streaming.alert_store` | `alert-store` | Inserts alerts into `intraday_alerts`, ignoring repeats by alert id |
+| `app.streaming.archiver` | `s3-archiver` | Buffers bars per partition and writes them to S3 as Parquet, committing only after the upload (see [Archiving To Amazon S3](#archiving-to-amazon-s3)) |
 | chart gateway (in the web server) | none | Reads every bar partition from the newest message and pushes bars to chart tabs; reads the watchlist to explain a ticker with no bars |
 
 Delivery guarantees:
@@ -351,6 +354,97 @@ docker compose --profile streaming start intraday-alerts
 ```
 
 Add `--dry-run` to see the new offsets without moving them, or use `--from-beginning`.
+
+## Archiving To Amazon S3
+
+Optional. Kafka deletes bars after 7 days and Postgres holds what the app needs, so the `s3-archiver`
+consumer group keeps the full history in S3 as Parquet, where it is cheap to store and can be queried with
+Athena or DuckDB (for example, to test a new alert rule on months of bars).
+
+```text
+s3://<bucket>/<prefix>/bars/date=2026-12-15/p005-00000000000000000120-00000000000000000479.parquet
+                             └ UTC day      └ partition └ first offset      └ last offset
+```
+
+- **Batched.** Each partition's bars are buffered until the buffer is `ARCHIVE_FLUSH_SECONDS` old (default
+  600) or holds `ARCHIVE_MAX_RECORDS` bars (default 10,000), then written as one file per UTC day. One object
+  per bar would leave millions of tiny files that are slow and costly to query.
+- **Committed after the upload.** The partition's offset is committed only once its files are in S3, so a
+  crash or failed upload means the bars are read again, never lost.
+- **Files are never replaced.** A file's name holds the day, partition and offset range of its rows, so the
+  same name always means the same rows. A slow upload from a worker that has just lost its partition can
+  land after the new owner's files, but it cannot overwrite them.
+- **Retries can overlap.** A crash or rebalance between an upload and its commit means those bars are
+  archived again in a file with a wider or narrower range. Every row stores `kafka_partition` and
+  `kafka_offset`, so queries drop the repeats (the `stoxlens_bars_unique` view below does this).
+- **Columns:** `ticker`, `minute` (UTC), `open`, `high`, `low`, `close`, `volume`, `trade_count`, `vwap`,
+  `source`, `event_id`, `kafka_partition`, `kafka_offset`.
+
+AWS setup (once):
+
+1. Create a bucket in the S3 console (names are global, e.g. `stoxlens-<your-name>-market-data`), with
+   "Block all public access" left on.
+2. In IAM, create a user for the archiver (no console access) with only this policy, replacing `BUCKET`
+   with your bucket and `stoxlens` with your `ARCHIVE_S3_PREFIX` if you changed it:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       { "Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::BUCKET" },
+       { "Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": "arn:aws:s3:::BUCKET/stoxlens/*" }
+     ]
+   }
+   ```
+
+3. Create an access key for that user and put it in `.env` with the bucket and its region:
+   `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `ARCHIVE_S3_BUCKET`.
+
+Run it next to the other workers (it checks the bucket first and stops with one line if it cannot reach it):
+
+```bash
+# on your machine, from backend/ (ARCHIVE_FLUSH_SECONDS=60 shows files within a minute or two)
+KAFKA_BOOTSTRAP_SERVERS=localhost:9092 ARCHIVE_FLUSH_SECONDS=60 python -m app.streaming.archiver
+# or with Docker Compose
+KAFKA_BOOTSTRAP_SERVERS=kafka:9092 docker compose --profile streaming --profile archive up --build
+```
+
+Query it with Athena. Replace `BUCKET`, and `stoxlens` in both locations with your `ARCHIVE_S3_PREFIX` if you
+changed it; partition projection finds new days without a crawler:
+
+```sql
+CREATE EXTERNAL TABLE stoxlens_bars (
+  ticker string, minute timestamp, open double, high double, low double, close double,
+  volume bigint, trade_count bigint, vwap double, source string, event_id string,
+  kafka_partition int, kafka_offset bigint
+)
+PARTITIONED BY (`date` string)
+STORED AS PARQUET
+LOCATION 's3://BUCKET/stoxlens/bars/'
+TBLPROPERTIES (
+  'projection.enabled' = 'true',
+  'projection.date.type' = 'date',
+  'projection.date.format' = 'yyyy-MM-dd',
+  'projection.date.range' = '2026-01-01,NOW',
+  'storage.location.template' = 's3://BUCKET/stoxlens/bars/date=${date}/'
+);
+
+-- One row per Kafka message, dropping copies from retried uploads. "date" is in the window's PARTITION BY so a
+-- filter on it still reads only that day's files.
+CREATE OR REPLACE VIEW stoxlens_bars_unique AS
+SELECT ticker, minute, open, high, low, close, volume, trade_count, vwap, source, event_id,
+       kafka_partition, kafka_offset, "date"
+FROM (
+  SELECT *, row_number() OVER (PARTITION BY "date", kafka_partition, kafka_offset) AS copy
+  FROM stoxlens_bars
+)
+WHERE copy = 1;
+
+SELECT ticker, count(*) AS bars, max(high) AS high, min(low) AS low
+FROM stoxlens_bars_unique
+WHERE "date" = '2026-12-15'
+GROUP BY ticker;
+```
 
 ## Testing And CI
 

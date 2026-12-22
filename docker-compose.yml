@@ -105,6 +105,21 @@ services:
     <<: *stream-worker
     command: ["python", "-m", "app.streaming.alert_store"]
 
+  # Needs an S3 bucket and AWS credentials, so it only runs with --profile archive.
+  s3-archiver:
+    <<: *stream-worker
+    profiles: ["archive"]
+    command: ["python", "-m", "app.streaming.archiver"]
+    environment:
+      <<: *stream-env
+      ARCHIVE_S3_BUCKET: ${ARCHIVE_S3_BUCKET:-}
+      ARCHIVE_S3_PREFIX: ${ARCHIVE_S3_PREFIX:-stoxlens}
+      ARCHIVE_FLUSH_SECONDS: ${ARCHIVE_FLUSH_SECONDS:-600}
+      ARCHIVE_MAX_RECORDS: ${ARCHIVE_MAX_RECORDS:-10000}
+      AWS_REGION: ${AWS_REGION:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+
 volumes:
   pgdata:
   kafkadata:

@@ -12,6 +12,7 @@ WATCHLIST_TOPIC = "watchlist.tickers"
 BAR_STORE_GROUP = "bar-store"
 ALERT_PROCESSOR_GROUP = "intraday-alerts"
 ALERT_STORE_GROUP = "alert-store"
+ARCHIVER_GROUP = "s3-archiver"
 
 DEFAULT_BARS_PARTITIONS = 6
 

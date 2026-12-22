@@ -223,8 +223,10 @@ def test_a_failed_dead_letter_write_blocks_the_commit_even_with_an_empty_queue()
         {"close": "100.5"},
         {"volume": 1.5},
         {"schema_version": 1e400},  # parses to infinity
+        {"volume": 2**63},  # valid JSON, but too big for a 64-bit column
+        {"trade_count": -(2**63) - 1},
     ],
-    ids=["bad-timestamp", "string-price", "fractional-volume", "infinite-version"],
+    ids=["bad-timestamp", "string-price", "fractional-volume", "infinite-version", "volume-over-int64", "trades-under-int64"],
 )
 def test_messages_with_invalid_fields_are_dead_lettered_instead_of_crashing_later(change: dict[str, Any]) -> None:
     stop = threading.Event()
